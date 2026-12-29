@@ -1,0 +1,56 @@
+//! skim — minimal cross-platform self-drawn UI framework.
+
+const std = @import("std");
+const types = @import("types.zig");
+const events = @import("events.zig");
+const app_mod = @import("app.zig");
+const draw_mod = @import("draw.zig");
+const image_mod = @import("image.zig");
+const window_mod = @import("window.zig");
+const platform = @import("platform/platform.zig");
+
+// Core types
+pub const Point = types.Point;
+pub const Size = types.Size;
+pub const Rect = types.Rect;
+pub const Color = types.Color;
+pub const WindowFlags = types.WindowFlags;
+pub const CursorShape = types.CursorShape;
+pub const Align = types.Align;
+pub const Key = types.Key;
+pub const Modifiers = types.Modifiers;
+pub const ScreenInfo = types.ScreenInfo;
+pub const TextMetrics = types.TextMetrics;
+pub const PlatformCapabilities = types.PlatformCapabilities;
+pub const AppOptions = types.AppOptions;
+pub const WindowOptions = types.WindowOptions;
+
+// Events
+pub const MouseButton = events.MouseButton;
+pub const EvMouse = events.EvMouse;
+pub const EvKey = events.EvKey;
+pub const EvScroll = events.EvScroll;
+
+// Runtime primitives
+pub const App = app_mod.App;
+pub const Timer = app_mod.Timer;
+pub const Screen = app_mod.Screen;
+pub const Window = window_mod.Window;
+pub const DrawContext = draw_mod.DrawContext;
+pub const Image = image_mod.Image;
+
+// Immediate-mode UI widgets
+pub const ui = @import("ui/ui.zig");
+
+// Exposed only when built with -Dheadless=true
+pub const headless = if (platform.is_headless) platform.backend else struct {};
+
+pub const is_headless = platform.is_headless;
+
+test {
+    std.testing.refAllDecls(@This());
+    _ = types;
+    if (platform.is_headless) {
+        _ = platform.backend;
+    }
+}

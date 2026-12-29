@@ -1,0 +1,16 @@
+.{
+    .name = .skim,
+    .version = "0.1.0",
+    .fingerprint = 0x9b7039a419046781,
+    .minimum_zig_version = "0.17.1",
+    .dependencies = .{},
+    .paths = .{
+        "build.zig",
+        "build.zig.zon",
+        "build_linux.zig",
+        "build_macos.zig",
+        "build_windows.zig",
+        "src",
+        "LICENSE",
+    },
+}
