@@ -22,6 +22,7 @@ IDWriteFactory* g_dwrite_factory = nullptr;
 HWND g_dispatch_hwnd = nullptr;
 bool g_com_initialized = false;
 bool g_app_initialized = false;
+bool g_app_accessory = false;
 
 struct DispatchPayload {
     SkimDispatchFn cb;
@@ -185,6 +186,10 @@ HINSTANCE app_hinstance() {
     return GetModuleHandleW(nullptr);
 }
 
+bool app_is_accessory() {
+    return g_app_accessory;
+}
+
 ID2D1Factory* d2d_factory() {
     ensure_factories();
     return g_d2d_factory;
@@ -265,9 +270,9 @@ SkimCapabilities win_capabilities() {
 extern "C" {
 
 void skim_os_app_init(bool accessory) {
-    (void)accessory;
     if (skim_win::g_app_initialized) return;
     skim_win::g_app_initialized = true;
+    skim_win::g_app_accessory = accessory;
 
     HRESULT hr = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
     if (SUCCEEDED(hr)) {
@@ -301,7 +306,7 @@ float skim_os_app_dpi_scale(void) {
 }
 
 const char* skim_os_app_preferred_language(void) {
-    static char buf[LOCALE_NAME_MAX_LENGTH * 4];
+    thread_local char buf[LOCALE_NAME_MAX_LENGTH * 4];
     buf[0] = '\0';
     wchar_t wide[LOCALE_NAME_MAX_LENGTH] = {};
     if (GetUserDefaultLocaleName(wide, LOCALE_NAME_MAX_LENGTH) > 0) {
