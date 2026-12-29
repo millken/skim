@@ -530,13 +530,9 @@ void skim_os_draw_fill_linear_gradient(
         D2D1::Point2F(x0, y0),
         D2D1::Point2F(x1, y1));
     if (SUCCEEDED(c->rt->CreateLinearGradientBrush(props, stop_coll, &brush)) && brush) {
-        D2D1_RECT_F fill_rc = D2D1::RectF(
-            c->dirty.x, c->dirty.y,
-            c->dirty.x + c->dirty.w, c->dirty.y + c->dirty.h);
-        if (fill_rc.right <= fill_rc.left || fill_rc.bottom <= fill_rc.top) {
-            fill_rc = D2D1::RectF(0.0f, 0.0f, c->width, c->height);
-        }
-        c->rt->FillRectangle(fill_rc, brush);
+        /* Target is already clipped to dirty rect and any active user clips,
+         * so filling a large rect stays correct under arbitrary transforms. */
+        c->rt->FillRectangle(D2D1::RectF(-1.0e6f, -1.0e6f, 1.0e6f, 1.0e6f), brush);
         brush->Release();
     }
     stop_coll->Release();

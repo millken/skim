@@ -45,14 +45,11 @@ typedef struct {
     int32_t hit_mode;
     SkimRect* hit_regions;
     int32_t hit_count;
-} SkimWin;
 
-static double skim_lin_content_scale(GtkWidget* widget) {
-    GdkScreen* screen = widget ? gtk_widget_get_screen(widget) : gdk_screen_get_default();
-    if (!screen) return 1.0;
-    double dpi = gdk_screen_get_resolution(screen);
-    return dpi > 0.0 ? dpi / 96.0 : 1.0;
-}
+    /* Inline edit state (included in input shape while active). */
+    bool edit_active;
+    SkimRect edit_rect;
+} SkimWin;
 
 static uint32_t skim_lin_mods(guint state) {
     uint32_t m = 0;
@@ -152,7 +149,7 @@ static void skim_lin_apply_hit_regions(SkimWin* w) {
     GdkWindow* gw = gtk_widget_get_window(w->win);
     if (!gw) return;
     GdkDisplay* dpy = gtk_widget_get_display(w->win);
-    double s = skim_lin_content_scale(w->win);
+    bool include_edit = w->edit_active && w->edit_rect.w > 0.0f && w->edit_rect.h > 0.0f;
 
     if (dpy && GDK_IS_X11_DISPLAY(dpy)) {
         Display* xdisplay = gdk_x11_display_get_xdisplay(dpy);
@@ -161,47 +158,65 @@ static void skim_lin_apply_hit_regions(SkimWin* w) {
         int shape_err = 0;
         if (xdisplay && XShapeQueryExtension(xdisplay, &shape_ev, &shape_err)) {
             int gdk_scale = gdk_window_get_scale_factor(gw);
-            double x_scale = s * (double)(gdk_scale > 0 ? gdk_scale : 1);
+            double x_scale = (double)(gdk_scale > 0 ? gdk_scale : 1);
             if (w->hit_mode < 0) {
                 XShapeCombineMask(xdisplay, xid, ShapeInput, 0, 0, None, ShapeSet);
-            } else if (w->hit_mode == 0 || w->hit_count <= 0) {
-                XShapeCombineRectangles(xdisplay, xid, ShapeInput, 0, 0, NULL, 0, ShapeSet, Unsorted);
             } else {
-                XRectangle* xrects = (XRectangle*)g_malloc0(sizeof(XRectangle) * (size_t)w->hit_count);
-                int valid_n = 0;
-                for (int32_t i = 0; i < w->hit_count; ++i) {
-                    const SkimRect* r = &w->hit_regions[i];
-                    if (r->w <= 0.0f || r->h <= 0.0f) continue;
-                    int x = (int)floor((double)r->x * x_scale);
-                    int y = (int)floor((double)r->y * x_scale);
-                    int rw = (int)ceil((double)r->w * x_scale);
-                    int rh = (int)ceil((double)r->h * x_scale);
-                    if (rw <= 0 || rh <= 0) continue;
-                    xrects[valid_n].x = (short)x;
-                    xrects[valid_n].y = (short)y;
-                    xrects[valid_n].width = (unsigned short)rw;
-                    xrects[valid_n].height = (unsigned short)rh;
-                    valid_n++;
+                int32_t cap = (w->hit_mode > 0 && w->hit_count > 0 ? w->hit_count : 0) + (include_edit ? 1 : 0);
+                if (cap == 0) {
+                    XShapeCombineRectangles(xdisplay, xid, ShapeInput, 0, 0, NULL, 0, ShapeSet, Unsorted);
+                } else {
+                    XRectangle* xrects = (XRectangle*)g_malloc0(sizeof(XRectangle) * (size_t)cap);
+                    int valid_n = 0;
+                    if (w->hit_mode > 0 && w->hit_regions) {
+                        for (int32_t i = 0; i < w->hit_count; ++i) {
+                            const SkimRect* r = &w->hit_regions[i];
+                            if (r->w <= 0.0f || r->h <= 0.0f) continue;
+                            int x = (int)floor((double)r->x * x_scale);
+                            int y = (int)floor((double)r->y * x_scale);
+                            int rw = (int)ceil((double)r->w * x_scale);
+                            int rh = (int)ceil((double)r->h * x_scale);
+                            if (rw <= 0 || rh <= 0) continue;
+                            xrects[valid_n].x = (short)x;
+                            xrects[valid_n].y = (short)y;
+                            xrects[valid_n].width = (unsigned short)rw;
+                            xrects[valid_n].height = (unsigned short)rh;
+                            valid_n++;
+                        }
+                    }
+                    if (include_edit) {
+                        int x = (int)floor((double)w->edit_rect.x * x_scale);
+                        int y = (int)floor((double)w->edit_rect.y * x_scale);
+                        int rw = (int)ceil((double)w->edit_rect.w * x_scale);
+                        int rh = (int)ceil((double)w->edit_rect.h * x_scale);
+                        if (rw > 0 && rh > 0) {
+                            xrects[valid_n].x = (short)x;
+                            xrects[valid_n].y = (short)y;
+                            xrects[valid_n].width = (unsigned short)rw;
+                            xrects[valid_n].height = (unsigned short)rh;
+                            valid_n++;
+                        }
+                    }
+                    XShapeCombineRectangles(
+                        xdisplay,
+                        xid,
+                        ShapeInput,
+                        0,
+                        0,
+                        valid_n > 0 ? xrects : NULL,
+                        valid_n,
+                        ShapeSet,
+                        Unsorted
+                    );
+                    g_free(xrects);
                 }
-                XShapeCombineRectangles(
-                    xdisplay,
-                    xid,
-                    ShapeInput,
-                    0,
-                    0,
-                    valid_n > 0 ? xrects : NULL,
-                    valid_n,
-                    ShapeSet,
-                    Unsorted
-                );
-                g_free(xrects);
             }
             gdk_display_flush(dpy);
             return;
         }
     }
 
-    /* Wayland or non-X11 (or XShape extension absent) fallback. */
+    /* Wayland or non-X11 (or XShape extension absent) fallback (GDK logical coords). */
     if (w->hit_mode < 0) {
         gdk_window_input_shape_combine_region(gw, NULL, 0, 0);
     } else {
@@ -211,13 +226,23 @@ static void skim_lin_apply_hit_regions(SkimWin* w) {
                 const SkimRect* r = &w->hit_regions[i];
                 if (r->w <= 0.0f || r->h <= 0.0f) continue;
                 cairo_rectangle_int_t rect;
-                rect.x = (int)floor((double)r->x * s);
-                rect.y = (int)floor((double)r->y * s);
-                rect.width = (int)ceil((double)r->w * s);
-                rect.height = (int)ceil((double)r->h * s);
+                rect.x = (int)floor((double)r->x);
+                rect.y = (int)floor((double)r->y);
+                rect.width = (int)ceil((double)r->w);
+                rect.height = (int)ceil((double)r->h);
                 if (rect.width > 0 && rect.height > 0) {
                     cairo_region_union_rectangle(region, &rect);
                 }
+            }
+        }
+        if (include_edit) {
+            cairo_rectangle_int_t rect;
+            rect.x = (int)floor((double)w->edit_rect.x);
+            rect.y = (int)floor((double)w->edit_rect.y);
+            rect.width = (int)ceil((double)w->edit_rect.w);
+            rect.height = (int)ceil((double)w->edit_rect.h);
+            if (rect.width > 0 && rect.height > 0) {
+                cairo_region_union_rectangle(region, &rect);
             }
         }
         gdk_window_input_shape_combine_region(gw, region, 0, 0);
@@ -233,12 +258,10 @@ static gboolean on_draw_cb(GtkWidget* widget, cairo_t* cr, gpointer user) {
 
     GtkAllocation alloc;
     gtk_widget_get_allocation(widget, &alloc);
-    double s = skim_lin_content_scale(widget);
 
     cairo_save(cr);
-    cairo_scale(cr, s, s);
 
-    double cx0 = 0.0, cy0 = 0.0, cx1 = (double)alloc.width / s, cy1 = (double)alloc.height / s;
+    double cx0 = 0.0, cy0 = 0.0, cx1 = (double)alloc.width, cy1 = (double)alloc.height;
     cairo_clip_extents(cr, &cx0, &cy0, &cx1, &cy1);
     SkimRect dirty = {
         (float)cx0,
@@ -257,7 +280,7 @@ static gboolean on_draw_cb(GtkWidget* widget, cairo_t* cr, gpointer user) {
 
     if (w->cbs.on_draw) {
         SkimDrawCtxImpl dc;
-        skim_lin_dc_init(&dc, cr, (double)alloc.width / s, (double)alloc.height / s, dirty);
+        skim_lin_dc_init(&dc, cr, (double)alloc.width, (double)alloc.height, dirty);
         w->cbs.on_draw(w->cbs.ctx, (SkimDrawCtx)&dc);
         skim_lin_dc_invalidate(&dc);
     }
@@ -270,14 +293,13 @@ static gboolean on_button_press(GtkWidget* widget, GdkEventButton* e, gpointer u
     (void)widget;
     SkimWin* w = (SkimWin*)user;
     if (!w) return FALSE;
-    if ((w->flags & SKIM_WIN_NON_ACTIVATING) == 0) {
+    if ((w->flags & SKIM_WIN_NON_ACTIVATING) == 0 && !w->edit_active) {
         gtk_widget_grab_focus(w->area);
     }
-    double s = skim_lin_content_scale(w->area);
     double lx = w->last_x;
     double ly = w->last_y;
-    w->last_x = e->x / s;
-    w->last_y = e->y / s;
+    w->last_x = e->x;
+    w->last_y = e->y;
     if (w->cbs.on_mouse_down) {
         int32_t clicks = (e->type == GDK_2BUTTON_PRESS) ? 2
                        : (e->type == GDK_3BUTTON_PRESS) ? 3 : 1;
@@ -299,9 +321,8 @@ static gboolean on_button_release(GtkWidget* widget, GdkEventButton* e, gpointer
     (void)widget;
     SkimWin* w = (SkimWin*)user;
     if (!w) return FALSE;
-    double s = skim_lin_content_scale(w->area);
-    double nx = e->x / s;
-    double ny = e->y / s;
+    double nx = e->x;
+    double ny = e->y;
     if (w->cbs.on_mouse_up) {
         w->cbs.on_mouse_up(
             w->cbs.ctx,
@@ -323,11 +344,10 @@ static gboolean on_motion(GtkWidget* widget, GdkEventMotion* e, gpointer user) {
     (void)widget;
     SkimWin* w = (SkimWin*)user;
     if (!w) return FALSE;
-    double s = skim_lin_content_scale(w->area);
     double lx = w->last_x;
     double ly = w->last_y;
-    w->last_x = e->x / s;
-    w->last_y = e->y / s;
+    w->last_x = e->x;
+    w->last_y = e->y;
     gboolean dragging = (e->state & (GDK_BUTTON1_MASK | GDK_BUTTON2_MASK | GDK_BUTTON3_MASK)) != 0;
     if (dragging) {
         if (w->cbs.on_mouse_drag) {
@@ -450,8 +470,7 @@ static gboolean resize_idle_cb(gpointer user) {
     SkimWin* w = (SkimWin*)user;
     w->resize_idle = 0;
     if (w->cbs.on_resize) {
-        double s = skim_lin_content_scale(w->area);
-        w->cbs.on_resize(w->cbs.ctx, (float)((double)w->pend_w / s), (float)((double)w->pend_h / s));
+        w->cbs.on_resize(w->cbs.ctx, (float)w->pend_w, (float)w->pend_h);
     }
     return G_SOURCE_REMOVE;
 }
@@ -474,12 +493,11 @@ static gboolean on_win_configure(GtkWidget* widget, GdkEventConfigure* e, gpoint
     (void)widget;
     SkimWin* w = (SkimWin*)user;
     if (!w) return FALSE;
-    if (w->hit_mode >= 0) {
+    if (w->hit_mode >= 0 || w->edit_active) {
         skim_lin_apply_hit_regions(w);
     }
     if (w->cbs.on_moved) {
-        double s = skim_lin_content_scale(w->win);
-        w->cbs.on_moved(w->cbs.ctx, (float)((double)e->x / s), (float)((double)e->y / s));
+        w->cbs.on_moved(w->cbs.ctx, (float)e->x, (float)e->y);
     }
     return FALSE;
 }
@@ -594,14 +612,13 @@ SkimWindow skim_os_window_create(
         skim_lin_apply_css(win, "window, .csd, .decoration { box-shadow: none; border: none; }");
     }
 
-    double s = skim_lin_content_scale(win);
-    int def_w = frame.w > 0.0f ? (int)ceil((double)frame.w * s) : 800;
-    int def_h = frame.h > 0.0f ? (int)ceil((double)frame.h * s) : 600;
+    int def_w = frame.w > 0.0f ? (int)ceil((double)frame.w) : 800;
+    int def_h = frame.h > 0.0f ? (int)ceil((double)frame.h) : 600;
     w->last_w = def_w;
     w->last_h = def_h;
     gtk_window_set_default_size(GTK_WINDOW(win), def_w, def_h);
     if (has_pos) {
-        gtk_window_move(GTK_WINDOW(win), (gint)round((double)frame.x * s), (gint)round((double)frame.y * s));
+        gtk_window_move(GTK_WINDOW(win), (gint)round((double)frame.x), (gint)round((double)frame.y));
     }
 
     w->overlay = gtk_overlay_new();
@@ -653,6 +670,9 @@ SkimWindow skim_os_window_create(
 void skim_os_window_destroy(SkimWindow win) {
     SkimWin* w = (SkimWin*)win;
     if (!w) return;
+    /* Silence callbacks before tearing down widgets (e.g. focus-out on destroy). */
+    memset(&w->cbs, 0, sizeof(w->cbs));
+    w->edit_active = false;
     if (w->resize_idle) {
         g_source_remove(w->resize_idle);
         w->resize_idle = 0;
@@ -681,10 +701,9 @@ void skim_os_window_set_title(SkimWindow win, const char* title) {
 void skim_os_window_set_frame(SkimWindow win, SkimRect frame) {
     SkimWin* w = (SkimWin*)win;
     if (!w || !w->win) return;
-    double s = skim_lin_content_scale(w->win);
-    gtk_window_move(GTK_WINDOW(w->win), (gint)round((double)frame.x * s), (gint)round((double)frame.y * s));
+    gtk_window_move(GTK_WINDOW(w->win), (gint)round((double)frame.x), (gint)round((double)frame.y));
     if (frame.w > 0.0f && frame.h > 0.0f) {
-        gtk_window_resize(GTK_WINDOW(w->win), (gint)ceil((double)frame.w * s), (gint)ceil((double)frame.h * s));
+        gtk_window_resize(GTK_WINDOW(w->win), (gint)ceil((double)frame.w), (gint)ceil((double)frame.h));
     }
 }
 
@@ -695,11 +714,10 @@ SkimRect skim_os_window_get_frame(SkimWindow win) {
     gint x = 0, y = 0, ww = 0, wh = 0;
     gtk_window_get_position(GTK_WINDOW(w->win), &x, &y);
     gtk_window_get_size(GTK_WINDOW(w->win), &ww, &wh);
-    double s = skim_lin_content_scale(w->win);
-    r.x = (float)((double)x / s);
-    r.y = (float)((double)y / s);
-    r.w = (float)((double)ww / s);
-    r.h = (float)((double)wh / s);
+    r.x = (float)x;
+    r.y = (float)y;
+    r.w = (float)ww;
+    r.h = (float)wh;
     return r;
 }
 
@@ -707,18 +725,17 @@ SkimSize skim_os_window_get_client_size(SkimWindow win) {
     SkimSize sz = {0.0f, 0.0f};
     SkimWin* w = (SkimWin*)win;
     if (!w || !w->area) return sz;
-    double s = skim_lin_content_scale(w->area);
     GtkAllocation alloc;
     gtk_widget_get_allocation(w->area, &alloc);
     if (alloc.width > 1 && alloc.height > 1) {
-        sz.width = (float)((double)alloc.width / s);
-        sz.height = (float)((double)alloc.height / s);
+        sz.width = (float)alloc.width;
+        sz.height = (float)alloc.height;
         return sz;
     }
     gint ww = 0, wh = 0;
     gtk_window_get_size(GTK_WINDOW(w->win), &ww, &wh);
-    sz.width = (float)((double)ww / s);
-    sz.height = (float)((double)wh / s);
+    sz.width = (float)ww;
+    sz.height = (float)wh;
     return sz;
 }
 
@@ -764,11 +781,10 @@ void skim_os_window_redraw(SkimWindow win) {
 void skim_os_window_redraw_rect(SkimWindow win, SkimRect rect) {
     SkimWin* w = (SkimWin*)win;
     if (!w || !w->area) return;
-    double s = skim_lin_content_scale(w->area);
-    int x = (int)floor((double)rect.x * s);
-    int y = (int)floor((double)rect.y * s);
-    int rw = (int)ceil((double)rect.w * s) + 2;
-    int rh = (int)ceil((double)rect.h * s) + 2;
+    int x = (int)floor((double)rect.x);
+    int y = (int)floor((double)rect.y);
+    int rw = (int)ceil((double)rect.w) + 2;
+    int rh = (int)ceil((double)rect.h) + 2;
     if (rw <= 0 || rh <= 0) return;
     gtk_widget_queue_draw_area(w->area, x, y, rw, rh);
 }
@@ -809,10 +825,16 @@ static void skim_lin_edit_finish(SkimWin* w, gboolean commit) {
     GtkWidget* e = w->edit;
     if (!e) return;
     w->edit = NULL; /* Re-entrancy guard: destroy fires focus-out. */
+    w->edit_active = false;
     char* text = commit ? g_strdup(gtk_entry_get_text(GTK_ENTRY(e))) : NULL;
     gtk_widget_destroy(e);
-    if ((w->flags & SKIM_WIN_NON_ACTIVATING) == 0 && w->area) {
+    if ((w->flags & SKIM_WIN_NON_ACTIVATING) != 0 && w->win) {
+        gtk_window_set_accept_focus(GTK_WINDOW(w->win), FALSE);
+    } else if (w->area) {
         gtk_widget_grab_focus(w->area);
+    }
+    if (w->win && gtk_widget_get_realized(w->win) && w->hit_mode >= 0) {
+        skim_lin_apply_hit_regions(w);
     }
     if (commit && w->cbs.on_edit_commit) {
         w->cbs.on_edit_commit(w->cbs.ctx, text ? text : "");
@@ -849,6 +871,7 @@ void skim_os_window_begin_text_edit(SkimWindow win, SkimRect rect, const char* t
     if (w->edit) {
         GtkWidget* old = w->edit;
         w->edit = NULL;
+        w->edit_active = false;
         gtk_widget_destroy(old);
     }
 
@@ -856,11 +879,10 @@ void skim_os_window_begin_text_edit(SkimWindow win, SkimRect rect, const char* t
     gtk_entry_set_text(GTK_ENTRY(e), text ? text : "");
     skim_lin_apply_css(e, "entry { min-height: 0; padding: 1px 4px; }");
 
-    double s = skim_lin_content_scale(w->overlay);
-    int ox = (int)round((double)rect.x * s);
-    int oy = (int)round((double)rect.y * s);
-    int ow = (int)round((double)rect.w * s);
-    int oh = (int)round((double)rect.h * s);
+    int ox = (int)round((double)rect.x);
+    int oy = (int)round((double)rect.y);
+    int ow = (int)round((double)rect.w);
+    int oh = (int)round((double)rect.h);
     if (ox < 0) ox = 0;
     if (oy < 0) oy = 0;
     if (ow < 1) ow = 1;
@@ -877,8 +899,20 @@ void skim_os_window_begin_text_edit(SkimWindow win, SkimRect rect, const char* t
     g_signal_connect(e, "key-press-event", G_CALLBACK(on_edit_key_press), w);
 
     w->edit = e;
+    w->edit_rect = rect;
+    w->edit_active = true;
+    if ((w->flags & SKIM_WIN_NON_ACTIVATING) != 0 && w->win) {
+        gtk_window_set_accept_focus(GTK_WINDOW(w->win), TRUE);
+    }
+    if (w->win && gtk_widget_get_realized(w->win) && w->hit_mode >= 0) {
+        skim_lin_apply_hit_regions(w);
+    }
+
     gtk_overlay_add_overlay(GTK_OVERLAY(w->overlay), e);
     gtk_widget_show(e);
+    if ((w->flags & SKIM_WIN_NON_ACTIVATING) != 0 && w->win && gtk_widget_get_visible(w->win)) {
+        gtk_window_present(GTK_WINDOW(w->win));
+    }
     gtk_widget_grab_focus(e);
     gtk_editable_select_region(GTK_EDITABLE(e), 0, -1);
 }

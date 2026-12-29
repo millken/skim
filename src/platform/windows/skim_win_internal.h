@@ -125,6 +125,7 @@ inline float clamp01(float v) {
 
 /* Shared factories and dispatch window (owned by app.cpp) */
 HINSTANCE app_hinstance();
+bool app_is_accessory();
 ID2D1Factory* d2d_factory();
 IDWriteFactory* dwrite_factory();
 HWND dispatch_hwnd();

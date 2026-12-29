@@ -20,12 +20,12 @@ static inline SkimDrawCtxImpl* skim_dc(SkimDrawCtx handle) {
 }
 
 static inline void use_fill(SkimDrawCtxImpl* dc) {
-    cairo_set_source_rgba(dc->cr, dc->fill_r, dc->fill_g, dc->fill_b, dc->fill_a);
+    cairo_set_source_rgba(dc->cr, dc->state.fill_r, dc->state.fill_g, dc->state.fill_b, dc->state.fill_a);
 }
 
 static inline void use_stroke(SkimDrawCtxImpl* dc) {
-    cairo_set_source_rgba(dc->cr, dc->stroke_r, dc->stroke_g, dc->stroke_b, dc->stroke_a);
-    cairo_set_line_width(dc->cr, dc->line_width);
+    cairo_set_source_rgba(dc->cr, dc->state.stroke_r, dc->state.stroke_g, dc->state.stroke_b, dc->state.stroke_a);
+    cairo_set_line_width(dc->cr, dc->state.line_width);
 }
 
 void skim_lin_dc_init(SkimDrawCtxImpl* dc, cairo_t* cr, double width, double height, SkimRect dirty) {
@@ -35,27 +35,32 @@ void skim_lin_dc_init(SkimDrawCtxImpl* dc, cairo_t* cr, double width, double hei
     dc->width = width;
     dc->height = height;
     dc->dirty = dirty;
-    dc->fill_r = 0.0;
-    dc->fill_g = 0.0;
-    dc->fill_b = 0.0;
-    dc->fill_a = 1.0;
-    dc->stroke_r = 0.0;
-    dc->stroke_g = 0.0;
-    dc->stroke_b = 0.0;
-    dc->stroke_a = 1.0;
-    dc->line_width = 1.0;
-    dc->font_family[0] = '\0';
-    dc->font_size = 13.0;
-    dc->text_r = 0.0;
-    dc->text_g = 0.0;
-    dc->text_b = 0.0;
-    dc->text_a = 1.0;
-    dc->h_align = SKIM_ALIGN_LEFT;
-    dc->v_align = SKIM_ALIGN_TOP;
+    dc->state.fill_r = 0.0;
+    dc->state.fill_g = 0.0;
+    dc->state.fill_b = 0.0;
+    dc->state.fill_a = 1.0;
+    dc->state.stroke_r = 0.0;
+    dc->state.stroke_g = 0.0;
+    dc->state.stroke_b = 0.0;
+    dc->state.stroke_a = 1.0;
+    dc->state.line_width = 1.0;
+    dc->state.font_family[0] = '\0';
+    dc->state.font_size = 13.0;
+    dc->state.text_r = 0.0;
+    dc->state.text_g = 0.0;
+    dc->state.text_b = 0.0;
+    dc->state.text_a = 1.0;
+    dc->state.h_align = SKIM_ALIGN_LEFT;
+    dc->state.v_align = SKIM_ALIGN_TOP;
+    dc->state_depth = 0;
 }
 
 void skim_lin_dc_invalidate(SkimDrawCtxImpl* dc) {
     if (!dc) return;
+    while (dc->cr && dc->state_depth > 0) {
+        dc->state_depth--;
+        cairo_restore(dc->cr);
+    }
     dc->valid = false;
     dc->cr = NULL;
 }
@@ -95,10 +100,10 @@ void skim_os_draw_clear_rect(SkimDrawCtx dc, float x, float y, float w, float h)
 void skim_os_draw_fill_color(SkimDrawCtx dc, float r, float g, float b, float a) {
     SkimDrawCtxImpl* c = skim_dc(dc);
     if (!c) return;
-    c->fill_r = r;
-    c->fill_g = g;
-    c->fill_b = b;
-    c->fill_a = a;
+    c->state.fill_r = r;
+    c->state.fill_g = g;
+    c->state.fill_b = b;
+    c->state.fill_a = a;
 }
 
 void skim_os_draw_fill_rect(SkimDrawCtx dc, float x, float y, float w, float h) {
@@ -158,16 +163,16 @@ void skim_os_draw_fill_round_rect(SkimDrawCtx dc, float x, float y, float w, flo
 void skim_os_draw_stroke_color(SkimDrawCtx dc, float r, float g, float b, float a) {
     SkimDrawCtxImpl* c = skim_dc(dc);
     if (!c) return;
-    c->stroke_r = r;
-    c->stroke_g = g;
-    c->stroke_b = b;
-    c->stroke_a = a;
+    c->state.stroke_r = r;
+    c->state.stroke_g = g;
+    c->state.stroke_b = b;
+    c->state.stroke_a = a;
 }
 
 void skim_os_draw_line_width(SkimDrawCtx dc, float width) {
     SkimDrawCtxImpl* c = skim_dc(dc);
     if (!c) return;
-    c->line_width = width;
+    c->state.line_width = width;
 }
 
 void skim_os_draw_stroke_line(SkimDrawCtx dc, float x0, float y0, float x1, float y1) {
@@ -281,11 +286,19 @@ void skim_os_draw_save(SkimDrawCtx dc) {
     SkimDrawCtxImpl* c = skim_dc(dc);
     if (!c) return;
     cairo_save(c->cr);
+    if (c->state_depth < SKIM_DRAW_STATE_MAX) {
+        c->state_stack[c->state_depth] = c->state;
+    }
+    c->state_depth++;
 }
 
 void skim_os_draw_restore(SkimDrawCtx dc) {
     SkimDrawCtxImpl* c = skim_dc(dc);
-    if (!c) return;
+    if (!c || c->state_depth <= 0) return;
+    c->state_depth--;
+    if (c->state_depth < SKIM_DRAW_STATE_MAX) {
+        c->state = c->state_stack[c->state_depth];
+    }
     cairo_restore(c->cr);
 }
 
@@ -357,10 +370,10 @@ void skim_os_draw_fill_linear_gradient(
 
 static PangoFontDescription* make_font_desc(const SkimDrawCtxImpl* c) {
     PangoFontDescription* fd = pango_font_description_new();
-    if (c->font_family[0] != '\0') {
-        pango_font_description_set_family(fd, c->font_family);
+    if (c->state.font_family[0] != '\0') {
+        pango_font_description_set_family(fd, c->state.font_family);
     }
-    double size = c->font_size > 0.0 ? c->font_size : 13.0;
+    double size = c->state.font_size > 0.0 ? c->state.font_size : 13.0;
     pango_font_description_set_absolute_size(fd, size * PANGO_SCALE);
     return fd;
 }
@@ -369,27 +382,27 @@ void skim_os_draw_font(SkimDrawCtx dc, const char* family, float size) {
     SkimDrawCtxImpl* c = skim_dc(dc);
     if (!c) return;
     if (family && family[0] != '\0') {
-        g_strlcpy(c->font_family, family, sizeof(c->font_family));
+        g_strlcpy(c->state.font_family, family, sizeof(c->state.font_family));
     } else {
-        c->font_family[0] = '\0';
+        c->state.font_family[0] = '\0';
     }
-    c->font_size = size > 0.0f ? (double)size : 13.0;
+    c->state.font_size = size > 0.0f ? (double)size : 13.0;
 }
 
 void skim_os_draw_text_color(SkimDrawCtx dc, float r, float g, float b, float a) {
     SkimDrawCtxImpl* c = skim_dc(dc);
     if (!c) return;
-    c->text_r = r;
-    c->text_g = g;
-    c->text_b = b;
-    c->text_a = a;
+    c->state.text_r = r;
+    c->state.text_g = g;
+    c->state.text_b = b;
+    c->state.text_a = a;
 }
 
 void skim_os_draw_text_align(SkimDrawCtx dc, uint8_t h_align, uint8_t v_align) {
     SkimDrawCtxImpl* c = skim_dc(dc);
     if (!c) return;
-    c->h_align = h_align;
-    c->v_align = v_align;
+    c->state.h_align = h_align;
+    c->state.v_align = v_align;
 }
 
 void skim_os_draw_text(SkimDrawCtx dc, const char* str, float x, float y) {
@@ -408,19 +421,19 @@ void skim_os_draw_text(SkimDrawCtx dc, const char* str, float x, float y) {
 
     double tx = x;
     double ty = y;
-    if (c->h_align == SKIM_ALIGN_CENTER) {
+    if (c->state.h_align == SKIM_ALIGN_CENTER) {
         tx -= pw * 0.5;
-    } else if (c->h_align == SKIM_ALIGN_RIGHT) {
+    } else if (c->state.h_align == SKIM_ALIGN_RIGHT) {
         tx -= pw;
     }
-    if (c->v_align == SKIM_ALIGN_CENTER) {
+    if (c->state.v_align == SKIM_ALIGN_CENTER) {
         ty -= ph * 0.5;
-    } else if (c->v_align == SKIM_ALIGN_BOTTOM) {
+    } else if (c->state.v_align == SKIM_ALIGN_BOTTOM) {
         ty -= ph;
     }
 
     cairo_save(c->cr);
-    cairo_set_source_rgba(c->cr, c->text_r, c->text_g, c->text_b, c->text_a);
+    cairo_set_source_rgba(c->cr, c->state.text_r, c->state.text_g, c->state.text_b, c->state.text_a);
     cairo_move_to(c->cr, tx, ty);
     pango_cairo_show_layout(c->cr, layout);
     cairo_restore(c->cr);

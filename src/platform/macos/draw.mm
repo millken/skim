@@ -68,6 +68,14 @@ void skim_draw_ctx_begin(SkimDrawContext* dc, CGContextRef cg, CGFloat width, CG
 }
 
 void skim_draw_ctx_end(SkimDrawContext* dc) {
+    // Unwind any unbalanced save() calls so the caller's CGContext stack stays clean.
+    while (dc->stack.size() > 1) {
+        skim_gstate_release(dc->stack.back());
+        dc->stack.pop_back();
+        if (dc->cg) {
+            CGContextRestoreGState(dc->cg);
+        }
+    }
     dc->valid = NO;
     dc->cg = NULL;
     skim_clear_stack(dc);

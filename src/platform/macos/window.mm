@@ -114,6 +114,23 @@ static uint32_t skim_macos_mods(NSEventModifierFlags flags) {
     return m;
 }
 
+static NSString* skim_macos_printable_key_text(NSEvent* event) {
+    NSString* chars = [event characters];
+    if (!chars || chars.length == 0) return nil;
+    unichar u0 = [chars characterAtIndex:0];
+    uint32_t cp = u0;
+    if (u0 >= 0xD800 && u0 <= 0xDBFF && chars.length >= 2) {
+        unichar u1 = [chars characterAtIndex:1];
+        if (u1 >= 0xDC00 && u1 <= 0xDFFF) {
+            cp = 0x10000u + (((uint32_t)(u0 - 0xD800) << 10) | (uint32_t)(u1 - 0xDC00));
+        }
+    }
+    if (cp < 0x20 || cp == 0x7F || (cp >= 0xF700 && cp <= 0xF8FF)) {
+        return nil;
+    }
+    return chars;
+}
+
 static int32_t skim_macos_mouse_button(NSEvent* event) {
     switch (event.buttonNumber) {
         case 0: return SKIM_MOUSE_LEFT;
@@ -330,6 +347,13 @@ static BOOL skim_get_allow_key_window(NSWindow* win) {
 
 - (NSView*)hitTest:(NSPoint)point {
     // AppKit passes `point` in the superview's coordinate space (unflipped).
+    //
+    // WindowServer constraint: true click-through to underlying apps only works
+    // over fully transparent (alpha == 0) pixels or when count == 0 sets
+    // `window.ignoresMouseEvents = YES`. For hitMode > 0 or on_hit_test, if a
+    // pixel has alpha > 0 WindowServer has already routed the event to this
+    // process, so returning nil drops the click inside the app rather than
+    // forwarding it behind the window (avoiding intrusive global event monitors).
     NSPoint local = [self convertPoint:point fromView:self.superview];
     if (!NSPointInRect(local, self.bounds)) {
         return nil;
@@ -510,7 +534,7 @@ static BOOL skim_get_allow_key_window(NSWindow* win) {
     // Do not call [super keyDown:] to avoid NSBeep for unhandled keys.
     if (!self->cbs.on_key_down) return;
     uint16_t key = skim_macos_key_to_skim(event.keyCode);
-    NSString* chars = [event characters];
+    NSString* chars = skim_macos_printable_key_text(event);
     const char* text = chars ? [chars UTF8String] : NULL;
     int32_t textLen = text ? (int32_t)std::strlen(text) : 0;
     self->cbs.on_key_down(self->cbs.ctx, key, skim_macos_mods(event.modifierFlags), text, textLen);
@@ -519,7 +543,7 @@ static BOOL skim_get_allow_key_window(NSWindow* win) {
 - (void)keyUp:(NSEvent*)event {
     if (!self->cbs.on_key_up) return;
     uint16_t key = skim_macos_key_to_skim(event.keyCode);
-    NSString* chars = [event characters];
+    NSString* chars = skim_macos_printable_key_text(event);
     const char* text = chars ? [chars UTF8String] : NULL;
     int32_t textLen = text ? (int32_t)std::strlen(text) : 0;
     self->cbs.on_key_up(self->cbs.ctx, key, skim_macos_mods(event.modifierFlags), text, textLen);
@@ -907,6 +931,12 @@ void skim_os_window_set_cursor(SkimWindow win, uint8_t shape) {
 }
 
 void skim_os_window_set_hit_regions(SkimWindow win, const SkimRect* regions, int32_t count) {
+    // macOS WindowServer constraint:
+    // - count == 0 sets `ignoresMouseEvents = YES` for true system-wide click-through.
+    // - count > 0 (or on_hit_test when count < 0) keeps `ignoresMouseEvents = NO`;
+    //   underlying apps receive clicks over alpha == 0 pixels (e.g. clearRect cutouts),
+    //   whereas returning nil from hitTest: over alpha > 0 pixels drops the event
+    //   rather than passing it through (no intrusive global monitors are installed).
     SkimWindowHandle* h = skim_win_handle(win);
     if (!h) return;
     @autoreleasepool {
@@ -983,6 +1013,9 @@ void skim_os_window_begin_text_edit(SkimWindow win, SkimRect rect, const char* t
             SkimView* sv = weakView;
             NSWindow* sw = weakWin;
             if (!sv || !sw || sv->editField != tf || !sv->editing) return;
+            if (skim_macos_is_accessory() && (sv->flags & SKIM_WIN_NON_ACTIVATING)) {
+                [NSApp activateIgnoringOtherApps:YES];
+            }
             [sw makeKeyWindow];
             [sw makeFirstResponder:tf];
             NSText* ed = [sw fieldEditor:NO forObject:tf];

@@ -22,13 +22,9 @@ typedef struct {
     uint32_t height;
 } SkimImageImpl;
 
-typedef struct {
-    cairo_t* cr;
-    bool valid;
-    double width;
-    double height;
-    SkimRect dirty;
+#define SKIM_DRAW_STATE_MAX 32
 
+typedef struct {
     /* Separate fill/stroke colors (Cairo shares one source). */
     double fill_r, fill_g, fill_b, fill_a;
     double stroke_r, stroke_g, stroke_b, stroke_a;
@@ -40,6 +36,18 @@ typedef struct {
     double text_r, text_g, text_b, text_a;
     uint8_t h_align;
     uint8_t v_align;
+} SkimDrawState;
+
+typedef struct {
+    cairo_t* cr;
+    bool valid;
+    double width;
+    double height;
+    SkimRect dirty;
+
+    SkimDrawState state;
+    SkimDrawState state_stack[SKIM_DRAW_STATE_MAX];
+    int32_t state_depth;
 } SkimDrawCtxImpl;
 
 void skim_lin_dc_init(SkimDrawCtxImpl* dc, cairo_t* cr, double width, double height, SkimRect dirty);

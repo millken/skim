@@ -36,6 +36,9 @@ struct SkimWinWindow {
     uint8_t cursor_shape = SKIM_CURSOR_ARROW;
     bool tracking_mouse = false;
     bool mouse_down = false;
+    bool has_last_mouse = false;
+    float last_mouse_x = 0.0f;
+    float last_mouse_y = 0.0f;
     int32_t drag_button = SKIM_MOUSE_NONE;
     int32_t hit_mode = -1; /* <0 full, ==0 click-through, >0 regions */
     std::vector<SkimRect> hit_regions;
@@ -202,6 +205,7 @@ struct SkimWinWindow {
         HRESULT hr = rt->EndDraw();
         if (hr == D2DERR_RECREATE_TARGET) {
             reset_render_target();
+            queue_layered_paint(dirty, force_full);
             return;
         }
 
@@ -267,6 +271,7 @@ struct SkimWinWindow {
         HRESULT hr = rt->EndDraw();
         if (hr == D2DERR_RECREATE_TARGET) {
             reset_render_target();
+            InvalidateRect(hwnd, &paint_rc, FALSE);
         }
     }
 
@@ -429,16 +434,81 @@ void emit_mouse(
     int32_t button,
     int32_t clicks
 ) {
-    if (!cb || !w) return;
+    if (!w) return;
     float s = w->scale > 0.0f ? w->scale : 1.0f;
     POINT pt = {GET_X_LPARAM(lp), GET_Y_LPARAM(lp)};
     float lx = static_cast<float>(pt.x) / s;
     float ly = static_cast<float>(pt.y) / s;
-    POINT scr = pt;
-    ClientToScreen(w->hwnd, &scr);
-    float gx = static_cast<float>(scr.x) / s;
-    float gy = static_cast<float>(scr.y) / s;
-    cb(w->cbs.ctx, gx, gy, lx, ly, button, clicks, current_modifiers());
+    float prev_x = w->has_last_mouse ? w->last_mouse_x : lx;
+    float prev_y = w->has_last_mouse ? w->last_mouse_y : ly;
+    w->last_mouse_x = lx;
+    w->last_mouse_y = ly;
+    w->has_last_mouse = true;
+    if (cb) {
+        cb(w->cbs.ctx, lx, ly, prev_x, prev_y, button, clicks, current_modifiers());
+    }
+}
+
+BOOL CALLBACK count_visible_cb(HWND h, LPARAM lp) {
+    if (IsWindowVisible(h)) {
+        wchar_t cls[32] = {};
+        if (GetClassNameW(h, cls, 32) > 0 && lstrcmpW(cls, kWindowClass) == 0) {
+            *reinterpret_cast<int*>(lp) += 1;
+        }
+    }
+    return TRUE;
+}
+
+int visible_skim_windows() {
+    int count = 0;
+    EnumThreadWindows(GetCurrentThreadId(), count_visible_cb, reinterpret_cast<LPARAM>(&count));
+    return count;
+}
+
+struct MonitorMatchCtx {
+    float lx;
+    float ly;
+    HMONITOR matched;
+    float scale;
+};
+
+BOOL CALLBACK find_logical_monitor_cb(HMONITOR mon, HDC, LPRECT, LPARAM lp) {
+    auto* ctx = reinterpret_cast<MonitorMatchCtx*>(lp);
+    MONITORINFO mi = {};
+    mi.cbSize = sizeof(mi);
+    if (!GetMonitorInfoW(mon, &mi)) return TRUE;
+    float s = monitor_dpi_scale(mon);
+    if (s <= 0.0f) s = 1.0f;
+    float left = static_cast<float>(mi.rcMonitor.left) / s;
+    float top = static_cast<float>(mi.rcMonitor.top) / s;
+    float right = static_cast<float>(mi.rcMonitor.right) / s;
+    float bottom = static_cast<float>(mi.rcMonitor.bottom) / s;
+    if (ctx->lx >= left && ctx->lx < right && ctx->ly >= top && ctx->ly < bottom) {
+        ctx->matched = mon;
+        ctx->scale = s;
+        return FALSE;
+    }
+    return TRUE;
+}
+
+void adjust_window_rect_for_dpi(RECT* rc, DWORD style, DWORD ex_style, float scale) {
+    using AdjustForDpiFn = BOOL(WINAPI*)(LPRECT, DWORD, BOOL, DWORD, UINT);
+    static AdjustForDpiFn s_fn = nullptr;
+    static bool s_looked = false;
+    if (!s_looked) {
+        s_looked = true;
+        HMODULE u32 = GetModuleHandleW(L"user32.dll");
+        if (u32) {
+            s_fn = reinterpret_cast<AdjustForDpiFn>(
+                reinterpret_cast<void*>(GetProcAddress(u32, "AdjustWindowRectExForDpi")));
+        }
+    }
+    UINT dpi = static_cast<UINT>(std::lround(96.0f * (scale > 0.0f ? scale : 1.0f)));
+    if (dpi == 0) dpi = 96;
+    if (s_fn && s_fn(rc, style, FALSE, ex_style, dpi)) {
+        return;
+    }
+    AdjustWindowRectEx(rc, style, FALSE, ex_style);
 }
 
 LRESULT CALLBACK edit_subclass_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
@@ -766,16 +836,22 @@ LRESULT CALLBACK window_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 return 0;
             }
             DestroyWindow(hwnd);
+            if (!app_is_accessory() && visible_skim_windows() == 0) {
+                PostQuitMessage(0);
+            }
             return 0;
         }
 
         case WM_NCDESTROY: {
+            /* Do NOT delete w here: Zig owns the handle and frees it in
+             * skim_os_window_destroy(). Zero callbacks so teardown cannot
+             * invoke stale handlers after the HWND is gone. */
+            w->cbs = {};
             w->close_text_edit(false);
             w->reset_render_target();
             w->release_dib();
             w->hwnd = nullptr;
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
-            delete w;
             return DefWindowProcW(hwnd, msg, wp, lp);
         }
 
@@ -831,17 +907,24 @@ SkimWindow skim_os_window_create(
         w->cbs = *cbs;
     }
 
-    /* Initial scale from target point (or primary monitor) */
+    /* Initial scale from target logical point (matching skim_os_screen_list) */
     HMONITOR mon = nullptr;
+    float initial_scale = 0.0f;
     if (has_pos) {
-        POINT pt = {static_cast<LONG>(frame.x), static_cast<LONG>(frame.y)};
-        mon = MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST);
-    } else {
+        skim_win::MonitorMatchCtx mctx = {frame.x, frame.y, nullptr, 1.0f};
+        EnumDisplayMonitors(
+            nullptr, nullptr, skim_win::find_logical_monitor_cb, reinterpret_cast<LPARAM>(&mctx));
+        if (mctx.matched) {
+            mon = mctx.matched;
+            initial_scale = mctx.scale;
+        }
+    }
+    if (!mon) {
         POINT pt = {0, 0};
         mon = MonitorFromPoint(pt, MONITOR_DEFAULTTOPRIMARY);
+        initial_scale = mon ? skim_win::monitor_dpi_scale(mon) : 1.0f;
     }
-    w->scale = mon ? skim_win::monitor_dpi_scale(mon) : 1.0f;
-    if (w->scale <= 0.0f) w->scale = 1.0f;
+    w->scale = initial_scale > 0.0f ? initial_scale : 1.0f;
 
     float lw = frame.w > 0.0f ? frame.w : 800.0f;
     float lh = frame.h > 0.0f ? frame.h : 600.0f;
@@ -850,7 +933,7 @@ SkimWindow skim_os_window_create(
 
     RECT adj = {0, 0, phys_w, phys_h};
     if (!w->is_transparent()) {
-        AdjustWindowRectEx(&adj, style, FALSE, ex_style);
+        skim_win::adjust_window_rect_for_dpi(&adj, style, ex_style, w->scale);
     }
     int win_w = adj.right - adj.left;
     int win_h = adj.bottom - adj.top;
@@ -894,15 +977,15 @@ SkimWindow skim_os_window_create(
 void skim_os_window_destroy(SkimWindow win) {
     auto* w = skim_win::as_win(win);
     if (!w) return;
+    w->cbs = {};
     HWND hwnd = w->hwnd;
     if (hwnd && IsWindow(hwnd)) {
         DestroyWindow(hwnd);
-    } else {
-        w->close_text_edit(false);
-        w->reset_render_target();
-        w->release_dib();
-        delete w;
     }
+    w->close_text_edit(false);
+    w->reset_render_target();
+    w->release_dib();
+    delete w;
 }
 
 void skim_os_window_set_title(SkimWindow win, const char* title) {
@@ -1026,7 +1109,7 @@ void skim_os_window_set_cursor(SkimWindow win, uint8_t shape) {
     auto* w = skim_win::as_win(win);
     if (!w) return;
     w->cursor_shape = shape;
-    if (w->hwnd) {
+    if (w->hwnd && (w->tracking_mouse || GetCapture() == w->hwnd)) {
         SetCursor(LoadCursorW(nullptr, skim_win::cursor_id_for_shape(shape)));
     }
 }
@@ -1037,7 +1120,7 @@ void skim_os_window_set_hit_regions(SkimWindow win, const SkimRect* regions, int
     if (count < 0) {
         w->hit_mode = -1;
         w->hit_regions.clear();
-    } else if (count == 0) {
+    } else if (count == 0 || !regions) {
         w->hit_mode = 0;
         w->hit_regions.clear();
     } else {
@@ -1058,15 +1141,37 @@ void skim_os_window_begin_text_edit(SkimWindow win, SkimRect rect, const char* t
     int height = std::max(16, static_cast<int>(std::lround(rect.h * s)));
 
     std::wstring wtext = skim_win::utf8_to_wide(text ? text : "");
-    HWND edit = CreateWindowExW(
-        0,
-        L"EDIT",
-        wtext.c_str(),
-        WS_CHILD | WS_VISIBLE | ES_AUTOHSCROLL | WS_BORDER,
-        x, y, width, height,
-        w->hwnd, nullptr,
-        skim_win::app_hinstance(),
-        nullptr);
+    HWND edit = nullptr;
+    bool use_popup = w->is_transparent() || w->is_non_activating();
+    if (use_popup) {
+        /* Layered (UpdateLayeredWindow) windows do not paint WS_CHILD HWNDs,
+         * and WS_EX_NOACTIVATE blocks focus; use an owned WS_POPUP EDIT. */
+        POINT scr = {x, y};
+        ClientToScreen(w->hwnd, &scr);
+        DWORD ex_style = WS_EX_TOOLWINDOW;
+        if (w->is_always_on_top()) {
+            ex_style |= WS_EX_TOPMOST;
+        }
+        edit = CreateWindowExW(
+            ex_style,
+            L"EDIT",
+            wtext.c_str(),
+            WS_POPUP | WS_VISIBLE | ES_AUTOHSCROLL | WS_BORDER,
+            scr.x, scr.y, width, height,
+            w->hwnd, nullptr,
+            skim_win::app_hinstance(),
+            nullptr);
+    } else {
+        edit = CreateWindowExW(
+            0,
+            L"EDIT",
+            wtext.c_str(),
+            WS_CHILD | WS_VISIBLE | ES_AUTOHSCROLL | WS_BORDER,
+            x, y, width, height,
+            w->hwnd, nullptr,
+            skim_win::app_hinstance(),
+            nullptr);
+    }
     if (!edit) return;
 
     w->edit_hwnd = edit;
@@ -1075,6 +1180,9 @@ void skim_os_window_begin_text_edit(SkimWindow win, SkimRect rect, const char* t
         SetWindowLongPtrW(edit, GWLP_WNDPROC, reinterpret_cast<LONG_PTR>(skim_win::edit_subclass_proc)));
 
     SendMessageW(edit, EM_SETSEL, 0, -1);
+    if (use_popup) {
+        SetForegroundWindow(edit);
+    }
     SetFocus(edit);
 }
 
