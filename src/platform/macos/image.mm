@@ -7,7 +7,6 @@
 
 #include "skim_macos_internal.h"
 
-#include <cstring>
 #include <new>
 
 extern "C" {
@@ -48,8 +47,31 @@ SkimImage skim_os_image_from_rgba(
         return NULL;
     }
 
+    // Convert straight RGBA input to premultiplied RGBA required by kCGImageAlphaPremultipliedLast.
     for (uint32_t y = 0; y < height; ++y) {
-        std::memcpy(dst + (size_t)y * dstStride, rgba + (size_t)y * stride, rowBytes);
+        const uint8_t* srcRow = rgba + (size_t)y * stride;
+        uint8_t* dstRow = dst + (size_t)y * dstStride;
+        for (uint32_t x = 0; x < width; ++x) {
+            const uint8_t* s = srcRow + (size_t)x * 4;
+            uint8_t* d = dstRow + (size_t)x * 4;
+            uint8_t a = s[3];
+            if (a == 255) {
+                d[0] = s[0];
+                d[1] = s[1];
+                d[2] = s[2];
+                d[3] = 255;
+            } else if (a == 0) {
+                d[0] = 0;
+                d[1] = 0;
+                d[2] = 0;
+                d[3] = 0;
+            } else {
+                d[0] = (uint8_t)(((uint32_t)s[0] * a + 127u) / 255u);
+                d[1] = (uint8_t)(((uint32_t)s[1] * a + 127u) / 255u);
+                d[2] = (uint8_t)(((uint32_t)s[2] * a + 127u) / 255u);
+                d[3] = a;
+            }
+        }
     }
 
     CGImageRef cgImage = CGBitmapContextCreateImage(bctx);
