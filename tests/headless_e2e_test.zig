@@ -1,0 +1,449 @@
+//! Comprehensive headless E2E test suite for skim + skim.ui.
+
+const std = @import("std");
+const skim = @import("skim");
+const headless = skim.headless;
+
+test "E2E: window lifecycle, WindowFlags, Screen.list, multi-window independent handlers" {
+    headless.reset();
+    defer headless.reset();
+
+    skim.App.init(.{ .accessory = true });
+    try std.testing.expect(headless.isAppInitialized());
+    try std.testing.expect(headless.isAppAccessory());
+
+    const screens = try skim.Screen.list(std.testing.allocator);
+    defer std.testing.allocator.free(screens);
+    try std.testing.expectEqual(@as(usize, 2), screens.len);
+    try std.testing.expect(screens[0].is_primary);
+    try std.testing.expectEqual(@as(f32, 2.0), screens[0].scale);
+    try std.testing.expectEqual(@as(f32, 2560), screens[1].frame.w);
+
+    const WinState = struct {
+        draws: u32 = 0,
+        clicks: u32 = 0,
+        last_key: skim.Key = .undefined,
+
+        pub fn onDraw(self: *@This(), _: *skim.Window, g: *skim.DrawContext) void {
+            self.draws += 1;
+            g.fillColor(skim.Color.hex(0x203040));
+            g.fillRect(0, 0, g.getWidth(), g.getHeight());
+        }
+
+        pub fn onMouseDown(self: *@This(), _: *skim.Window, _: skim.EvMouse) void {
+            self.clicks += 1;
+        }
+
+        pub fn onKeyDown(self: *@This(), _: *skim.Window, ev: skim.EvKey) void {
+            self.last_key = ev.key;
+        }
+    };
+
+    var st_a: WinState = .{};
+    var st_b: WinState = .{};
+
+    const flags_overlay: skim.WindowFlags = .{
+        .title = false,
+        .border = false,
+        .resizable = false,
+        .transparent = true,
+        .always_on_top = true,
+        .exclude_from_capture = true,
+        .no_shadow = true,
+        .non_activating = true,
+    };
+
+    const win_a = try skim.Window.create(std.testing.allocator, .{
+        .title = "overlay-a",
+        .flags = flags_overlay,
+        .frame = .{ .x = 0, .y = 0, .w = 1920, .h = 1080 },
+    }, &st_a);
+    defer win_a.destroy();
+
+    const win_b = try skim.Window.create(std.testing.allocator, .{
+        .title = "tool-b",
+        .width = 400,
+        .height = 300,
+    }, &st_b);
+    defer win_b.destroy();
+
+    win_a.show();
+    win_b.show();
+    try std.testing.expect(headless.isVisible(win_a.os_win));
+    try std.testing.expect(headless.isVisible(win_b.os_win));
+    try std.testing.expectEqualStrings("overlay-a", headless.lastTitle(win_a.os_win));
+    try std.testing.expectEqualStrings("tool-b", headless.lastTitle(win_b.os_win));
+    try std.testing.expectEqual(flags_overlay, headless.lastFlags(win_a.os_win));
+    try std.testing.expect(!headless.lastFlags(win_b.os_win).transparent);
+
+    headless.simulateMouseDown(win_a.os_win, .left, 10, 10, 0, 0, 1, .{});
+    headless.simulateKeyDown(win_b.os_win, .escape, .{}, "");
+
+    try std.testing.expectEqual(@as(u32, 1), st_a.clicks);
+    try std.testing.expectEqual(@as(u32, 0), st_b.clicks);
+    try std.testing.expectEqual(skim.Key.undefined, st_a.last_key);
+    try std.testing.expectEqual(skim.Key.escape, st_b.last_key);
+
+    win_b.hide();
+    try std.testing.expect(!headless.isVisible(win_b.os_win));
+    try std.testing.expect(headless.isVisible(win_a.os_win));
+}
+
+test "E2E: transparent auto_clear_dirty_rect, clearRect, and redrawRect dirtyRect propagation" {
+    headless.reset();
+    defer headless.reset();
+
+    const State = struct {
+        last_dirty: skim.Rect = .{},
+
+        pub fn onDraw(self: *@This(), _: *skim.Window, g: *skim.DrawContext) void {
+            self.last_dirty = g.dirtyRect();
+            g.fillColor(skim.Color.rgba(0, 0, 0, 0.45));
+            g.fillRect(0, 0, g.getWidth(), g.getHeight());
+            g.clearRect(100, 120, 300, 200);
+        }
+    };
+
+    var st: State = .{};
+    const win = try skim.Window.create(std.testing.allocator, .{
+        .title = "clear-test",
+        .flags = .{ .title = false, .transparent = true },
+        .frame = .{ .x = 0, .y = 0, .w = 800, .h = 600 },
+    }, &st);
+    defer win.destroy();
+
+    const dirty: skim.Rect = .{ .x = 50, .y = 400, .w = 420, .h = 44 };
+    win.redrawRect(dirty);
+    try std.testing.expectEqual(dirty, headless.pendingRedrawRect(win.os_win).?);
+
+    headless.pumpDraw(win.os_win);
+    try std.testing.expectEqual(dirty, st.last_dirty);
+
+    const ops = headless.recordedOps(win.os_win);
+    try std.testing.expect(ops.len >= 4);
+    try std.testing.expectEqual(headless.DrawOpKind.auto_clear_dirty_rect, ops[0].kind);
+    try std.testing.expectEqual(dirty, ops[0].rect);
+
+    var found_clear = false;
+    for (ops) |op| {
+        if (op.kind == .clear_rect) {
+            try std.testing.expectEqual(skim.Rect{ .x = 100, .y = 120, .w = 300, .h = 200 }, op.rect);
+            found_clear = true;
+        }
+    }
+    try std.testing.expect(found_clear);
+}
+
+test "E2E: setHitRegions, clearHitRegions, and hitTest pass-through vs interception" {
+    headless.reset();
+    defer headless.reset();
+
+    const State = struct {
+        intercept_zone: skim.Rect = .{ .x = 10, .y = 10, .w = 100, .h = 50 },
+
+        pub fn hitTest(self: *@This(), _: *skim.Window, x: f32, y: f32) bool {
+            return self.intercept_zone.contains(x, y);
+        }
+    };
+
+    var st: State = .{};
+    const win = try skim.Window.create(std.testing.allocator, .{
+        .title = "hit-test",
+        .flags = .{ .title = false, .transparent = true },
+        .frame = .{ .x = 0, .y = 0, .w = 500, .h = 400 },
+    }, &st);
+    defer win.destroy();
+
+    // Default full_intercept still respects hitTest callback
+    try std.testing.expectEqual(headless.HitRegionMode.full_intercept, headless.getHitRegionMode(win.os_win));
+    try std.testing.expect(headless.hitTestPoint(win.os_win, 20, 20));
+    try std.testing.expect(!headless.hitTestPoint(win.os_win, 200, 200));
+
+    // Empty slice = full click-through
+    win.setHitRegions(&.{});
+    try std.testing.expectEqual(headless.HitRegionMode.click_through, headless.getHitRegionMode(win.os_win));
+    try std.testing.expect(!headless.hitTestPoint(win.os_win, 20, 20));
+
+    // Regions filter first, then hitTest callback
+    win.setHitRegions(&.{
+        .{ .x = 0, .y = 0, .w = 60, .h = 60 },
+        .{ .x = 200, .y = 200, .w = 50, .h = 50 },
+    });
+    try std.testing.expectEqual(headless.HitRegionMode.regions, headless.getHitRegionMode(win.os_win));
+    try std.testing.expect(headless.hitTestPoint(win.os_win, 20, 20)); // inside region AND hitTest
+    try std.testing.expect(!headless.hitTestPoint(win.os_win, 80, 20)); // outside region, inside hitTest
+    try std.testing.expect(!headless.hitTestPoint(win.os_win, 210, 210)); // inside region, outside hitTest
+
+    // clearHitRegions restores full_intercept
+    win.clearHitRegions();
+    try std.testing.expectEqual(headless.HitRegionMode.full_intercept, headless.getHitRegionMode(win.os_win));
+    try std.testing.expect(headless.hitTestPoint(win.os_win, 80, 20));
+}
+
+test "E2E: skim.ui full interaction (button, toggle, slider, 8-dir resizeHandles, cursor, hollow pass-through)" {
+    headless.reset();
+    defer headless.reset();
+
+    const OverlayApp = struct {
+        ui: skim.ui.Context = skim.ui.Context.init(),
+        clicks: u32 = 0,
+        mic: bool = false,
+        volume: f32 = 50.0,
+        sel: skim.Rect = .{ .x = 200, .y = 150, .w = 300, .h = 200 },
+        bounds: skim.Rect = .{ .x = 0, .y = 0, .w = 1000, .h = 700 },
+        last_handle: skim.ui.Handle = .none,
+
+        pub fn onDraw(self: *@This(), win: *skim.Window, g: *skim.DrawContext) void {
+            self.ui.beginFrame();
+            g.fillColor(skim.Color.rgba(0, 0, 0, 0.45));
+            g.fillRect(0, 0, g.getWidth(), g.getHeight());
+            g.clearRect(self.sel.x, self.sel.y, self.sel.w, self.sel.h);
+
+            const rz = self.ui.resizeHandles(g, "sel", &self.sel, self.bounds, .{ .width = 100, .height = 80 });
+            self.last_handle = rz.active_handle;
+
+            if (self.ui.button(g, "btn", .{ .x = 20, .y = 20, .w = 80, .h = 30 }, "Rec")) {
+                self.clicks += 1;
+            }
+            _ = self.ui.toggle(g, "mic", .{ .x = 110, .y = 20, .w = 70, .h = 30 }, "Mic", &self.mic);
+            _ = self.ui.slider(g, "vol", .{ .x = 190, .y = 20, .w = 120, .h = 26 }, &self.volume, 0.0, 100.0);
+            self.ui.meter(g, .{ .x = 320, .y = 24, .w = 80, .h = 16 }, 0.7, 0.9);
+
+            const res = self.ui.endFrame();
+            win.setHitRegions(res.hit_regions);
+            win.setCursor(res.cursor);
+        }
+
+        pub fn onMouseDown(self: *@This(), win: *skim.Window, ev: skim.EvMouse) void {
+            self.ui.feedMouseDown(&ev);
+            win.redraw();
+        }
+        pub fn onMouseUp(self: *@This(), win: *skim.Window, ev: skim.EvMouse) void {
+            self.ui.feedMouseUp(&ev);
+            win.redraw();
+        }
+        pub fn onMouseDrag(self: *@This(), win: *skim.Window, ev: skim.EvMouse) void {
+            self.ui.feedMouseDrag(&ev);
+            win.redraw();
+        }
+        pub fn onMouseMove(self: *@This(), win: *skim.Window, ev: skim.EvMouse) void {
+            self.ui.feedMouseMove(&ev);
+            win.redraw();
+        }
+    };
+
+    var app: OverlayApp = .{};
+    const win = try skim.Window.create(std.testing.allocator, .{
+        .title = "e2e-ui",
+        .flags = .{ .title = false, .transparent = true },
+        .frame = .{ .x = 0, .y = 0, .w = 1000, .h = 700 },
+    }, &app);
+    defer win.destroy();
+
+    headless.pumpDraw(win.os_win);
+
+    // Hollow interior of sel (350, 250) passes clicks through!
+    try std.testing.expect(!headless.hitTestPoint(win.os_win, 350, 250));
+    // Border strip and handles intercept
+    try std.testing.expect(headless.hitTestPoint(win.os_win, 350, 150)); // top border
+    try std.testing.expect(headless.hitTestPoint(win.os_win, 200, 150)); // NW handle
+    try std.testing.expect(headless.hitTestPoint(win.os_win, 50, 30)); // button
+
+    // Button click inside fires
+    headless.simulateMouseDown(win.os_win, .left, 50, 30, 0, 0, 1, .{});
+    headless.pumpDraw(win.os_win);
+    try std.testing.expectEqual(skim.CursorShape.pointer, headless.lastCursor(win.os_win));
+    headless.simulateMouseUp(win.os_win, .left, 55, 32, 0, 0, 1, .{});
+    headless.pumpDraw(win.os_win);
+    try std.testing.expectEqual(@as(u32, 1), app.clicks);
+
+    // Button press inside + release outside cancels
+    headless.simulateMouseDown(win.os_win, .left, 50, 30, 0, 0, 1, .{});
+    headless.pumpDraw(win.os_win);
+    headless.simulateMouseUp(win.os_win, .left, 600, 600, 0, 0, 1, .{});
+    headless.pumpDraw(win.os_win);
+    try std.testing.expectEqual(@as(u32, 1), app.clicks);
+
+    // Toggle flip
+    headless.simulateMouseDown(win.os_win, .left, 140, 30, 0, 0, 1, .{});
+    headless.pumpDraw(win.os_win);
+    headless.simulateMouseUp(win.os_win, .left, 140, 30, 0, 0, 1, .{});
+    headless.pumpDraw(win.os_win);
+    try std.testing.expect(app.mic);
+
+    // Slider drag clamping (min & max)
+    headless.simulateMouseDown(win.os_win, .left, 250, 30, 0, 0, 1, .{});
+    headless.pumpDraw(win.os_win);
+    headless.simulateMouseDrag(win.os_win, .left, 900, 30, 0, 0, 1, .{});
+    headless.pumpDraw(win.os_win);
+    try std.testing.expectApproxEqAbs(@as(f32, 100.0), app.volume, 0.001);
+    headless.simulateMouseDrag(win.os_win, .left, 50, 30, 0, 0, 1, .{});
+    headless.pumpDraw(win.os_win);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.0), app.volume, 0.001);
+    headless.simulateMouseUp(win.os_win, .left, 50, 30, 0, 0, 1, .{});
+    headless.pumpDraw(win.os_win);
+
+    // 8-direction resizeHandles: NW, N, NE, E, SE, S, SW, W + move
+    const cases = [_]struct {
+        sx: f32,
+        sy: f32,
+        ex: f32,
+        ey: f32,
+        cursor: skim.CursorShape,
+        handle: skim.ui.Handle,
+    }{
+        .{ .sx = 200, .sy = 150, .ex = 180, .ey = 140, .cursor = .resize_nwse, .handle = .nw },
+        .{ .sx = 350, .sy = 150, .ex = 350, .ey = 120, .cursor = .resize_ns, .handle = .n },
+        .{ .sx = 500, .sy = 150, .ex = 520, .ey = 130, .cursor = .resize_nesw, .handle = .ne },
+        .{ .sx = 500, .sy = 250, .ex = 530, .ey = 250, .cursor = .resize_ew, .handle = .e },
+        .{ .sx = 500, .sy = 350, .ex = 540, .ey = 370, .cursor = .resize_nwse, .handle = .se },
+        .{ .sx = 350, .sy = 350, .ex = 350, .ey = 390, .cursor = .resize_ns, .handle = .s },
+        .{ .sx = 200, .sy = 350, .ex = 170, .ey = 380, .cursor = .resize_nesw, .handle = .sw },
+        .{ .sx = 200, .sy = 250, .ex = 160, .ey = 250, .cursor = .resize_ew, .handle = .w },
+        .{ .sx = 260, .sy = 150, .ex = 290, .ey = 170, .cursor = .move, .handle = .move },
+    };
+
+    for (cases) |c| {
+        app.sel = .{ .x = 200, .y = 150, .w = 300, .h = 200 };
+        headless.pumpDraw(win.os_win);
+        headless.simulateMouseMove(win.os_win, c.sx, c.sy, 0, 0, .{});
+        headless.pumpDraw(win.os_win);
+        try std.testing.expectEqual(c.cursor, headless.lastCursor(win.os_win));
+
+        headless.simulateMouseDown(win.os_win, .left, c.sx, c.sy, 0, 0, 1, .{});
+        headless.pumpDraw(win.os_win);
+        try std.testing.expectEqual(c.handle, app.last_handle);
+        headless.simulateMouseDrag(win.os_win, .left, c.ex, c.ey, 0, 0, 1, .{});
+        headless.pumpDraw(win.os_win);
+        try std.testing.expectEqual(c.cursor, headless.lastCursor(win.os_win));
+        headless.simulateMouseUp(win.os_win, .left, c.ex, c.ey, 0, 0, 1, .{});
+        headless.pumpDraw(win.os_win);
+    }
+
+    // Move clamps inside bounds
+    app.sel = .{ .x = 200, .y = 150, .w = 300, .h = 200 };
+    headless.pumpDraw(win.os_win);
+    headless.simulateMouseDown(win.os_win, .left, 260, 150, 0, 0, 1, .{});
+    headless.pumpDraw(win.os_win);
+    headless.simulateMouseDrag(win.os_win, .left, 2000, 2000, 0, 0, 1, .{});
+    headless.pumpDraw(win.os_win);
+    try std.testing.expectEqual(@as(f32, 700), app.sel.x);
+    try std.testing.expectEqual(@as(f32, 500), app.sel.y);
+    headless.simulateMouseUp(win.os_win, .left, 2000, 2000, 0, 0, 1, .{});
+    headless.pumpDraw(win.os_win);
+}
+
+test "E2E: Timer.start + advanceTimeMs triggers partial redrawRect on toolbar" {
+    headless.reset();
+    defer headless.reset();
+
+    const State = struct {
+        win: ?*skim.Window = null,
+        toolbar: skim.Rect = .{ .x = 120, .y = 500, .w = 400, .h = 44 },
+        ticks: u32 = 0,
+
+        fn onTick(self: *@This()) void {
+            self.ticks += 1;
+            if (self.win) |w| w.redrawRect(self.toolbar);
+        }
+    };
+
+    var st: State = .{};
+    const win = try skim.Window.create(std.testing.allocator, .{
+        .title = "timer-test",
+        .frame = .{ .x = 0, .y = 0, .w = 800, .h = 600 },
+    }, &st);
+    defer win.destroy();
+    st.win = win;
+
+    const timer = skim.Timer.start(100, &st, State.onTick);
+    defer timer.stop();
+
+    try std.testing.expect(headless.pendingRedrawRect(win.os_win) == null);
+    headless.advanceTimeMs(310);
+    try std.testing.expectEqual(@as(u32, 3), st.ticks);
+    try std.testing.expectEqual(st.toolbar, headless.pendingRedrawRect(win.os_win).?);
+}
+
+test "E2E: beginTextEdit / onEditCommit IME round-trip" {
+    headless.reset();
+    defer headless.reset();
+
+    const State = struct {
+        committed: [64]u8 = @splat(0),
+        len: usize = 0,
+
+        pub fn onEditCommit(self: *@This(), _: *skim.Window, text: []const u8) void {
+            const n = @min(text.len, self.committed.len);
+            @memcpy(self.committed[0..n], text[0..n]);
+            self.len = n;
+        }
+    };
+
+    var st: State = .{};
+    const win = try skim.Window.create(std.testing.allocator, .{
+        .title = "ime-test",
+        .frame = .{ .x = 0, .y = 0, .w = 400, .h = 200 },
+    }, &st);
+    defer win.destroy();
+
+    const edit_rect: skim.Rect = .{ .x = 40, .y = 50, .w = 200, .h = 28 };
+    win.beginTextEdit(edit_rect, "initial");
+    try std.testing.expect(headless.isTextEditActive(win.os_win));
+    try std.testing.expectEqual(edit_rect, headless.lastTextEditRect(win.os_win));
+    try std.testing.expectEqualStrings("initial", headless.lastTextEditSeed(win.os_win));
+
+    headless.simulateCommitTextEdit(win.os_win, "中文输入 OK");
+    try std.testing.expect(!headless.isTextEditActive(win.os_win));
+    try std.testing.expectEqualStrings("中文输入 OK", st.committed[0..st.len]);
+}
+
+test "E2E: Image.fromRGBA + drawImageRect + measureText" {
+    headless.reset();
+    defer headless.reset();
+
+    const State = struct {
+        img: ?*skim.Image = null,
+        metrics: skim.TextMetrics = .{},
+
+        pub fn onDraw(self: *@This(), _: *skim.Window, g: *skim.DrawContext) void {
+            g.font("", 20.0);
+            self.metrics = g.measureText("Hello");
+            if (self.img) |im| {
+                g.drawImageRect(
+                    im,
+                    .{ .x = 0, .y = 0, .w = 8, .h = 8 },
+                    .{ .x = 10, .y = 20, .w = 100, .h = 50 },
+                );
+            }
+        }
+    };
+
+    const pixels: [16 * 16 * 4]u8 = @splat(255);
+    const img = try skim.Image.fromRGBA(std.testing.allocator, 16, 16, &pixels);
+    defer img.destroy();
+    try std.testing.expectEqual(skim.Size{ .width = 16, .height = 16 }, img.getSize());
+
+    var st: State = .{ .img = img };
+    const win = try skim.Window.create(std.testing.allocator, .{
+        .title = "image-test",
+        .frame = .{ .x = 0, .y = 0, .w = 320, .h = 240 },
+    }, &st);
+    defer win.destroy();
+
+    headless.pumpDraw(win.os_win);
+    // Headless deterministic measureText: 5 chars * 20.0 * 0.6 = 60.0
+    try std.testing.expectApproxEqAbs(@as(f32, 60.0), st.metrics.width, 0.001);
+    try std.testing.expectApproxEqAbs(@as(f32, 20.0), st.metrics.height, 0.001);
+
+    const ops = headless.recordedOps(win.os_win);
+    var saw_image_rect = false;
+    for (ops) |op| {
+        if (op.kind == .image_rect) {
+            try std.testing.expectEqual(skim.Rect{ .x = 0, .y = 0, .w = 8, .h = 8 }, op.src_rect);
+            try std.testing.expectEqual(skim.Rect{ .x = 10, .y = 20, .w = 100, .h = 50 }, op.rect);
+            saw_image_rect = true;
+        }
+    }
+    try std.testing.expect(saw_image_rect);
+}
