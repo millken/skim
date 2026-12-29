@@ -1,15 +1,23 @@
 //! macOS backend build configuration.
-//! Stage 2 populates `mm_sources` with the AppKit/CoreGraphics/CoreText ObjC++ files.
+//! Compiles the AppKit/CoreGraphics/CoreText ObjC++ backend under `src/platform/macos/`.
 
 const std = @import("std");
 
-const mm_sources = [_][]const u8{};
+const mm_sources = [_][]const u8{
+    "src/platform/macos/app.mm",
+    "src/platform/macos/window.mm",
+    "src/platform/macos/draw.mm",
+    "src/platform/macos/image.mm",
+};
 
 pub fn configure(mod: *std.Build.Module, b: *std.Build) void {
     mod.addIncludePath(b.path("src/platform"));
     mod.addIncludePath(b.path("src/platform/macos"));
     for (mm_sources) |src| {
-        mod.addCSourceFile(.{ .file = b.path(src), .flags = &.{"-fobjc-arc"} });
+        mod.addCSourceFile(.{
+            .file = b.path(src),
+            .flags = &.{ "-fobjc-arc", "-std=c++17", "-Wall", "-Wextra" },
+        });
     }
     mod.linkFramework("Cocoa", .{});
     mod.linkFramework("CoreGraphics", .{});
