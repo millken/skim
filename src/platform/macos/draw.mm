@@ -1,0 +1,561 @@
+/**
+ * draw.mm - macOS CoreGraphics + CoreText immediate-mode DrawContext backend.
+ *
+ * Implements every skim_os_draw_* symbol declared in src/platform/skim_abi.h.
+ * Valid only inside drawRect: (guarded by SkimDrawContext->valid).
+ */
+
+#include "skim_macos_internal.h"
+
+#include <algorithm>
+#include <assert.h>
+
+/* ============================================================================
+ * SkimDrawContext lifecycle & graphics state stack
+ * ========================================================================= */
+
+static void skim_gstate_release(SkimGState& s) {
+    if (s.font) {
+        CFRelease(s.font);
+        s.font = NULL;
+    }
+}
+
+static SkimGState skim_gstate_default(void) {
+    SkimGState s;
+    s.fillR = 0.0f;   s.fillG = 0.0f;   s.fillB = 0.0f;   s.fillA = 1.0f;
+    s.strokeR = 0.0f; s.strokeG = 0.0f; s.strokeB = 0.0f; s.strokeA = 1.0f;
+    s.lineWidth = 1.0f;
+    s.font = CTFontCreateUIFontForLanguage(kCTFontUIFontSystem, 13.0, NULL);
+    s.textR = 0.0f;   s.textG = 0.0f;   s.textB = 0.0f;   s.textA = 1.0f;
+    s.hAlign = SKIM_ALIGN_LEFT;
+    s.vAlign = SKIM_ALIGN_TOP;
+    return s;
+}
+
+static void skim_clear_stack(SkimDrawContext* dc) {
+    for (SkimGState& s : dc->stack) {
+        skim_gstate_release(s);
+    }
+    dc->stack.clear();
+}
+
+@implementation SkimDrawContext
+
+- (void)dealloc {
+    skim_clear_stack(self);
+}
+
+@end
+
+void skim_draw_ctx_begin(SkimDrawContext* dc, CGContextRef cg, CGFloat width, CGFloat height, NSRect dirtyRect) {
+    skim_clear_stack(dc);
+    dc->cg = cg;
+    dc->width = width;
+    dc->height = height;
+    dc->dirtyRect.x = (float)dirtyRect.origin.x;
+    dc->dirtyRect.y = (float)dirtyRect.origin.y;
+    dc->dirtyRect.w = (float)dirtyRect.size.width;
+    dc->dirtyRect.h = (float)dirtyRect.size.height;
+    dc->valid = YES;
+
+    SkimGState initial = skim_gstate_default();
+    dc->stack.push_back(initial);
+
+    CGContextSetRGBFillColor(cg, initial.fillR, initial.fillG, initial.fillB, initial.fillA);
+    CGContextSetRGBStrokeColor(cg, initial.strokeR, initial.strokeG, initial.strokeB, initial.strokeA);
+    CGContextSetLineWidth(cg, initial.lineWidth);
+}
+
+void skim_draw_ctx_end(SkimDrawContext* dc) {
+    dc->valid = NO;
+    dc->cg = NULL;
+    skim_clear_stack(dc);
+}
+
+SkimDrawContext* skim_draw_ctx_validate(SkimDrawCtx dc) {
+    SkimDrawContext* c = dc ? (__bridge SkimDrawContext*)dc : nil;
+    if (!c || !c->valid || !c->cg || c->stack.empty()) {
+        assert(c != nil && c->valid && "SkimDrawCtx used outside on_draw callback");
+        return nil;
+    }
+    return c;
+}
+
+static inline SkimGState& skim_cur_state(SkimDrawContext* c) {
+    return c->stack.back();
+}
+
+/* ============================================================================
+ * Helpers
+ * ========================================================================= */
+
+static CGPathRef skim_create_rounded_rect_path(float x, float y, float w, float h, float radius) {
+    CGRect rect = CGRectMake(x, y, w, h);
+    if (w <= 0.0f || h <= 0.0f) {
+        return CGPathCreateWithRect(rect, NULL);
+    }
+    float r = std::max(0.0f, std::min(radius, std::min(w, h) * 0.5f));
+    if (r <= 0.0f) {
+        return CGPathCreateWithRect(rect, NULL);
+    }
+    return CGPathCreateWithRoundedRect(rect, r, r, NULL);
+}
+
+static CTLineRef skim_create_ctline(CTFontRef font, const char* str, float r, float g, float b, float a) {
+    if (!font || !str) return NULL;
+    CFStringRef s = CFStringCreateWithCString(NULL, str, kCFStringEncodingUTF8);
+    if (!s) return NULL;
+
+    CGColorRef color = CGColorCreateGenericRGB(r, g, b, a);
+    if (!color) {
+        CFRelease(s);
+        return NULL;
+    }
+
+    CFStringRef keys[2] = { kCTFontAttributeName, kCTForegroundColorAttributeName };
+    CFTypeRef vals[2] = { font, color };
+    CFDictionaryRef attrs = CFDictionaryCreate(
+        NULL,
+        (const void**)keys,
+        (const void**)vals,
+        2,
+        &kCFTypeDictionaryKeyCallBacks,
+        &kCFTypeDictionaryValueCallBacks
+    );
+
+    CTLineRef line = NULL;
+    if (attrs) {
+        CFAttributedStringRef as = CFAttributedStringCreate(NULL, s, attrs);
+        if (as) {
+            line = CTLineCreateWithAttributedString(as);
+            CFRelease(as);
+        }
+        CFRelease(attrs);
+    }
+
+    CGColorRelease(color);
+    CFRelease(s);
+    return line;
+}
+
+/* ============================================================================
+ * C ABI implementation
+ * ========================================================================= */
+
+extern "C" {
+
+float skim_os_draw_get_width(SkimDrawCtx dc) {
+    SkimDrawContext* c = skim_draw_ctx_validate(dc);
+    return c ? (float)c->width : 0.0f;
+}
+
+float skim_os_draw_get_height(SkimDrawCtx dc) {
+    SkimDrawContext* c = skim_draw_ctx_validate(dc);
+    return c ? (float)c->height : 0.0f;
+}
+
+SkimRect skim_os_draw_dirty_rect(SkimDrawCtx dc) {
+    SkimDrawContext* c = skim_draw_ctx_validate(dc);
+    if (!c) {
+        SkimRect empty = { 0, 0, 0, 0 };
+        return empty;
+    }
+    return c->dirtyRect;
+}
+
+void skim_os_draw_clear_rect(SkimDrawCtx dc, float x, float y, float w, float h) {
+    SkimDrawContext* c = skim_draw_ctx_validate(dc);
+    if (!c) return;
+    CGContextClearRect(c->cg, CGRectMake(x, y, w, h));
+}
+
+/* ---- Fill ---- */
+
+void skim_os_draw_fill_color(SkimDrawCtx dc, float r, float g, float b, float a) {
+    SkimDrawContext* c = skim_draw_ctx_validate(dc);
+    if (!c) return;
+    SkimGState& s = skim_cur_state(c);
+    s.fillR = r; s.fillG = g; s.fillB = b; s.fillA = a;
+    CGContextSetRGBFillColor(c->cg, r, g, b, a);
+}
+
+void skim_os_draw_fill_rect(SkimDrawCtx dc, float x, float y, float w, float h) {
+    SkimDrawContext* c = skim_draw_ctx_validate(dc);
+    if (!c) return;
+    CGContextFillRect(c->cg, CGRectMake(x, y, w, h));
+}
+
+void skim_os_draw_fill_circle(SkimDrawCtx dc, float cx, float cy, float radius) {
+    SkimDrawContext* c = skim_draw_ctx_validate(dc);
+    if (!c) return;
+    CGContextFillEllipseInRect(c->cg, CGRectMake(cx - radius, cy - radius, radius * 2.0f, radius * 2.0f));
+}
+
+void skim_os_draw_fill_ellipse(SkimDrawCtx dc, float cx, float cy, float rx, float ry) {
+    SkimDrawContext* c = skim_draw_ctx_validate(dc);
+    if (!c) return;
+    CGContextFillEllipseInRect(c->cg, CGRectMake(cx - rx, cy - ry, rx * 2.0f, ry * 2.0f));
+}
+
+void skim_os_draw_fill_round_rect(SkimDrawCtx dc, float x, float y, float w, float h, float radius) {
+    SkimDrawContext* c = skim_draw_ctx_validate(dc);
+    if (!c) return;
+    CGPathRef path = skim_create_rounded_rect_path(x, y, w, h, radius);
+    if (!path) return;
+    CGContextBeginPath(c->cg);
+    CGContextAddPath(c->cg, path);
+    CGContextFillPath(c->cg);
+    CGPathRelease(path);
+}
+
+/* ---- Stroke ---- */
+
+void skim_os_draw_stroke_color(SkimDrawCtx dc, float r, float g, float b, float a) {
+    SkimDrawContext* c = skim_draw_ctx_validate(dc);
+    if (!c) return;
+    SkimGState& s = skim_cur_state(c);
+    s.strokeR = r; s.strokeG = g; s.strokeB = b; s.strokeA = a;
+    CGContextSetRGBStrokeColor(c->cg, r, g, b, a);
+}
+
+void skim_os_draw_line_width(SkimDrawCtx dc, float width) {
+    SkimDrawContext* c = skim_draw_ctx_validate(dc);
+    if (!c) return;
+    skim_cur_state(c).lineWidth = width;
+    CGContextSetLineWidth(c->cg, width);
+}
+
+void skim_os_draw_stroke_line(SkimDrawCtx dc, float x0, float y0, float x1, float y1) {
+    SkimDrawContext* c = skim_draw_ctx_validate(dc);
+    if (!c) return;
+    CGContextBeginPath(c->cg);
+    CGContextMoveToPoint(c->cg, x0, y0);
+    CGContextAddLineToPoint(c->cg, x1, y1);
+    CGContextStrokePath(c->cg);
+}
+
+void skim_os_draw_stroke_rect(SkimDrawCtx dc, float x, float y, float w, float h) {
+    SkimDrawContext* c = skim_draw_ctx_validate(dc);
+    if (!c) return;
+    CGContextStrokeRect(c->cg, CGRectMake(x, y, w, h));
+}
+
+void skim_os_draw_stroke_circle(SkimDrawCtx dc, float cx, float cy, float radius) {
+    SkimDrawContext* c = skim_draw_ctx_validate(dc);
+    if (!c) return;
+    CGContextStrokeEllipseInRect(c->cg, CGRectMake(cx - radius, cy - radius, radius * 2.0f, radius * 2.0f));
+}
+
+void skim_os_draw_stroke_ellipse(SkimDrawCtx dc, float cx, float cy, float rx, float ry) {
+    SkimDrawContext* c = skim_draw_ctx_validate(dc);
+    if (!c) return;
+    CGContextStrokeEllipseInRect(c->cg, CGRectMake(cx - rx, cy - ry, rx * 2.0f, ry * 2.0f));
+}
+
+void skim_os_draw_stroke_round_rect(SkimDrawCtx dc, float x, float y, float w, float h, float radius) {
+    SkimDrawContext* c = skim_draw_ctx_validate(dc);
+    if (!c) return;
+    CGPathRef path = skim_create_rounded_rect_path(x, y, w, h, radius);
+    if (!path) return;
+    CGContextBeginPath(c->cg);
+    CGContextAddPath(c->cg, path);
+    CGContextStrokePath(c->cg);
+    CGPathRelease(path);
+}
+
+/* ---- Path ---- */
+
+void skim_os_draw_path_begin(SkimDrawCtx dc) {
+    SkimDrawContext* c = skim_draw_ctx_validate(dc);
+    if (!c) return;
+    CGContextBeginPath(c->cg);
+}
+
+void skim_os_draw_path_move_to(SkimDrawCtx dc, float x, float y) {
+    SkimDrawContext* c = skim_draw_ctx_validate(dc);
+    if (!c) return;
+    CGContextMoveToPoint(c->cg, x, y);
+}
+
+void skim_os_draw_path_line_to(SkimDrawCtx dc, float x, float y) {
+    SkimDrawContext* c = skim_draw_ctx_validate(dc);
+    if (!c) return;
+    CGContextAddLineToPoint(c->cg, x, y);
+}
+
+void skim_os_draw_path_curve_to(SkimDrawCtx dc, float cx1, float cy1, float cx2, float cy2, float x, float y) {
+    SkimDrawContext* c = skim_draw_ctx_validate(dc);
+    if (!c) return;
+    CGContextAddCurveToPoint(c->cg, cx1, cy1, cx2, cy2, x, y);
+}
+
+void skim_os_draw_path_close(SkimDrawCtx dc) {
+    SkimDrawContext* c = skim_draw_ctx_validate(dc);
+    if (!c) return;
+    CGContextClosePath(c->cg);
+}
+
+void skim_os_draw_path_fill(SkimDrawCtx dc) {
+    SkimDrawContext* c = skim_draw_ctx_validate(dc);
+    if (!c) return;
+    CGContextFillPath(c->cg);
+}
+
+void skim_os_draw_path_stroke(SkimDrawCtx dc) {
+    SkimDrawContext* c = skim_draw_ctx_validate(dc);
+    if (!c) return;
+    CGContextStrokePath(c->cg);
+}
+
+void skim_os_draw_path_fill_stroke(SkimDrawCtx dc) {
+    SkimDrawContext* c = skim_draw_ctx_validate(dc);
+    if (!c) return;
+    CGContextDrawPath(c->cg, kCGPathFillStroke);
+}
+
+/* ---- Graphics state / transforms / clip ---- */
+
+void skim_os_draw_save(SkimDrawCtx dc) {
+    SkimDrawContext* c = skim_draw_ctx_validate(dc);
+    if (!c) return;
+    CGContextSaveGState(c->cg);
+    SkimGState copy = skim_cur_state(c);
+    if (copy.font) {
+        CFRetain(copy.font);
+    }
+    c->stack.push_back(copy);
+}
+
+void skim_os_draw_restore(SkimDrawCtx dc) {
+    SkimDrawContext* c = skim_draw_ctx_validate(dc);
+    if (!c) return;
+    if (c->stack.size() <= 1) return;
+    skim_gstate_release(c->stack.back());
+    c->stack.pop_back();
+    CGContextRestoreGState(c->cg);
+}
+
+void skim_os_draw_translate(SkimDrawCtx dc, float tx, float ty) {
+    SkimDrawContext* c = skim_draw_ctx_validate(dc);
+    if (!c) return;
+    CGContextTranslateCTM(c->cg, tx, ty);
+}
+
+void skim_os_draw_scale(SkimDrawCtx dc, float sx, float sy) {
+    SkimDrawContext* c = skim_draw_ctx_validate(dc);
+    if (!c) return;
+    CGContextScaleCTM(c->cg, sx, sy);
+}
+
+void skim_os_draw_rotate(SkimDrawCtx dc, float radians) {
+    SkimDrawContext* c = skim_draw_ctx_validate(dc);
+    if (!c) return;
+    CGContextRotateCTM(c->cg, radians);
+}
+
+void skim_os_draw_clip_rect(SkimDrawCtx dc, float x, float y, float w, float h) {
+    SkimDrawContext* c = skim_draw_ctx_validate(dc);
+    if (!c) return;
+    CGContextClipToRect(c->cg, CGRectMake(x, y, w, h));
+}
+
+/* ---- Linear gradient ---- */
+
+void skim_os_draw_fill_linear_gradient(
+    SkimDrawCtx dc,
+    float x0,
+    float y0,
+    float x1,
+    float y1,
+    const float* comps,
+    const float* stops,
+    uint32_t n
+) {
+    SkimDrawContext* c = skim_draw_ctx_validate(dc);
+    if (!c || !comps || n == 0) return;
+
+    uint32_t count = n > 16 ? 16 : n;
+    CGFloat cgComps[16 * 4];
+    CGFloat cgStops[16];
+
+    if (count == 1) {
+        for (uint32_t k = 0; k < 4; ++k) {
+            cgComps[k] = comps[k];
+            cgComps[4 + k] = comps[k];
+        }
+        cgStops[0] = 0.0;
+        cgStops[1] = 1.0;
+        count = 2;
+    } else {
+        for (uint32_t i = 0; i < count * 4; ++i) {
+            cgComps[i] = comps[i];
+        }
+        for (uint32_t i = 0; i < count; ++i) {
+            cgStops[i] = stops ? (CGFloat)stops[i] : (CGFloat)i / (CGFloat)(count - 1);
+        }
+    }
+
+    CGColorSpaceRef cs = CGColorSpaceCreateDeviceRGB();
+    if (!cs) return;
+    CGGradientRef grad = CGGradientCreateWithColorComponents(cs, cgComps, cgStops, count);
+    if (grad) {
+        CGContextDrawLinearGradient(
+            c->cg,
+            grad,
+            CGPointMake(x0, y0),
+            CGPointMake(x1, y1),
+            kCGGradientDrawsBeforeStartLocation | kCGGradientDrawsAfterEndLocation
+        );
+        CGGradientRelease(grad);
+    }
+    CGColorSpaceRelease(cs);
+}
+
+/* ---- Text ---- */
+
+void skim_os_draw_font(SkimDrawCtx dc, const char* family, float size) {
+    SkimDrawContext* c = skim_draw_ctx_validate(dc);
+    if (!c) return;
+    SkimGState& s = skim_cur_state(c);
+    if (s.font) {
+        CFRelease(s.font);
+        s.font = NULL;
+    }
+
+    float ptSize = size > 0.0f ? size : 13.0f;
+    if (family && family[0] != '\0') {
+        CFStringRef fam = CFStringCreateWithCString(NULL, family, kCFStringEncodingUTF8);
+        if (fam) {
+            s.font = CTFontCreateWithName(fam, ptSize, NULL);
+            CFRelease(fam);
+        }
+    }
+    if (!s.font) {
+        s.font = CTFontCreateUIFontForLanguage(kCTFontUIFontSystem, ptSize, NULL);
+    }
+}
+
+void skim_os_draw_text_color(SkimDrawCtx dc, float r, float g, float b, float a) {
+    SkimDrawContext* c = skim_draw_ctx_validate(dc);
+    if (!c) return;
+    SkimGState& s = skim_cur_state(c);
+    s.textR = r; s.textG = g; s.textB = b; s.textA = a;
+}
+
+void skim_os_draw_text_align(SkimDrawCtx dc, uint8_t h_align, uint8_t v_align) {
+    SkimDrawContext* c = skim_draw_ctx_validate(dc);
+    if (!c) return;
+    SkimGState& s = skim_cur_state(c);
+    s.hAlign = h_align;
+    s.vAlign = v_align;
+}
+
+void skim_os_draw_text(SkimDrawCtx dc, const char* str, float x, float y) {
+    SkimDrawContext* c = skim_draw_ctx_validate(dc);
+    if (!c || !str || str[0] == '\0') return;
+    SkimGState& s = skim_cur_state(c);
+    if (!s.font) return;
+
+    CTLineRef line = skim_create_ctline(s.font, str, s.textR, s.textG, s.textB, s.textA);
+    if (!line) return;
+
+    CGFloat ascent = 0, descent = 0, leading = 0;
+    double tw = CTLineGetTypographicBounds(line, &ascent, &descent, &leading);
+
+    CGFloat ax = x;
+    CGFloat ay = y;
+    if (s.hAlign == SKIM_ALIGN_CENTER) {
+        ax -= (CGFloat)(tw * 0.5);
+    } else if (s.hAlign == SKIM_ALIGN_RIGHT) {
+        ax -= (CGFloat)tw;
+    }
+
+    if (s.vAlign == SKIM_ALIGN_CENTER) {
+        ay += (ascent - descent) * 0.5;
+    } else if (s.vAlign == SKIM_ALIGN_BOTTOM) {
+        ay -= descent;
+    } else {
+        ay += ascent;
+    }
+
+    // Flip locally around the baseline so CoreText glyphs render upright in SkimView (isFlipped = YES).
+    CGContextSaveGState(c->cg);
+    CGContextTranslateCTM(c->cg, ax, ay);
+    CGContextScaleCTM(c->cg, 1.0, -1.0);
+    CGContextSetTextMatrix(c->cg, CGAffineTransformIdentity);
+    CGContextSetTextPosition(c->cg, 0, 0);
+    CTLineDraw(line, c->cg);
+    CGContextRestoreGState(c->cg);
+
+    CFRelease(line);
+}
+
+SkimTextMetrics skim_os_draw_measure_text(SkimDrawCtx dc, const char* str) {
+    SkimTextMetrics out = { 0, 0, 0, 0 };
+    SkimDrawContext* c = skim_draw_ctx_validate(dc);
+    if (!c) return out;
+    SkimGState& s = skim_cur_state(c);
+    if (!s.font) return out;
+
+    if (!str || str[0] == '\0') {
+        CGFloat ascent = CTFontGetAscent(s.font);
+        CGFloat descent = CTFontGetDescent(s.font);
+        out.ascent = (float)ascent;
+        out.descent = (float)descent;
+        out.height = (float)(ascent + descent);
+        return out;
+    }
+
+    CTLineRef line = skim_create_ctline(s.font, str, s.textR, s.textG, s.textB, s.textA);
+    if (!line) return out;
+
+    CGFloat ascent = 0, descent = 0, leading = 0;
+    double tw = CTLineGetTypographicBounds(line, &ascent, &descent, &leading);
+    CFRelease(line);
+
+    out.width = (float)tw;
+    out.ascent = (float)ascent;
+    out.descent = (float)descent;
+    out.height = (float)(ascent + descent);
+    return out;
+}
+
+/* ---- Image ---- */
+
+void skim_os_draw_image(SkimDrawCtx dc, SkimImage img, float x, float y) {
+    SkimDrawContext* c = skim_draw_ctx_validate(dc);
+    SkimImageImpl* im = skim_image_unwrap(img);
+    if (!c || !im || !im->cgImage) return;
+
+    CGFloat w = (CGFloat)im->width;
+    CGFloat h = (CGFloat)im->height;
+
+    CGContextSaveGState(c->cg);
+    CGContextTranslateCTM(c->cg, x, y + h);
+    CGContextScaleCTM(c->cg, 1.0, -1.0);
+    CGContextDrawImage(c->cg, CGRectMake(0, 0, w, h), im->cgImage);
+    CGContextRestoreGState(c->cg);
+}
+
+void skim_os_draw_image_rect(SkimDrawCtx dc, SkimImage img, SkimRect src, SkimRect dst) {
+    SkimDrawContext* c = skim_draw_ctx_validate(dc);
+    SkimImageImpl* im = skim_image_unwrap(img);
+    if (!c || !im || !im->cgImage) return;
+    if (src.w <= 0.0f || src.h <= 0.0f || dst.w <= 0.0f || dst.h <= 0.0f) return;
+
+    // CGImageCreateWithImageInRect uses top-left Y-down pixel coordinates.
+    CGRect crop = CGRectMake(src.x, src.y, src.w, src.h);
+    CGImageRef sub = CGImageCreateWithImageInRect(im->cgImage, crop);
+    if (!sub) return;
+
+    CGContextSaveGState(c->cg);
+    CGContextTranslateCTM(c->cg, dst.x, dst.y + dst.h);
+    CGContextScaleCTM(c->cg, 1.0, -1.0);
+    CGContextDrawImage(c->cg, CGRectMake(0, 0, dst.w, dst.h), sub);
+    CGContextRestoreGState(c->cg);
+
+    CGImageRelease(sub);
+}
+
+} /* extern "C" */
