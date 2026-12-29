@@ -58,6 +58,7 @@ extern "c" fn skim_os_draw_fill_rect(dc: ?*anyopaque, x: f32, y: f32, w: f32, h:
 extern "c" fn skim_os_draw_fill_round_rect(dc: ?*anyopaque, x: f32, y: f32, w: f32, h: f32, radius: f32) void;
 extern "c" fn skim_os_draw_stroke_color(dc: ?*anyopaque, r: f32, g: f32, b: f32, a: f32) void;
 extern "c" fn skim_os_draw_line_width(dc: ?*anyopaque, width: f32) void;
+extern "c" fn skim_os_draw_stroke_line(dc: ?*anyopaque, x0: f32, y0: f32, x1: f32, y1: f32) void;
 extern "c" fn skim_os_draw_stroke_round_rect(dc: ?*anyopaque, x: f32, y: f32, w: f32, h: f32, radius: f32) void;
 extern "c" fn skim_os_draw_path_begin(dc: ?*anyopaque) void;
 extern "c" fn skim_os_draw_path_move_to(dc: ?*anyopaque, x: f32, y: f32) void;
@@ -237,6 +238,57 @@ test "rounded rect, gradient, transform, clip, and path primitives" {
     const rr_center = try readPixel(os, 60, 60);
     try testing.expectEqual(@as(u8, 255), rr_center.a);
     try testing.expect(rr_center.g > 200);
+}
+
+test "save and restore preserve fill, stroke, line width, font, and align state" {
+    const os = skim_lin_test_offscreen_create(128, 64) orelse return error.OutOfMemory;
+    defer skim_lin_test_offscreen_destroy(os);
+    const dc = skim_lin_test_offscreen_dc(os);
+
+    skim_os_draw_fill_color(dc, 1.0, 0.0, 0.0, 1.0); // red
+    skim_os_draw_stroke_color(dc, 0.0, 1.0, 0.0, 1.0); // green
+    skim_os_draw_line_width(dc, 2.0);
+    skim_os_draw_font(dc, "sans-serif", 12.0);
+    skim_os_draw_text_color(dc, 1.0, 1.0, 0.0, 1.0);
+    skim_os_draw_text_align(dc, 3, 4); // right, bottom
+    const m_before = skim_os_draw_measure_text(dc, "State");
+
+    skim_os_draw_save(dc);
+    skim_os_draw_fill_color(dc, 0.0, 0.0, 1.0, 1.0); // blue
+    skim_os_draw_stroke_color(dc, 1.0, 1.0, 1.0, 1.0); // white
+    skim_os_draw_line_width(dc, 10.0);
+    skim_os_draw_font(dc, "sans-serif", 32.0);
+    skim_os_draw_text_color(dc, 0.0, 0.0, 0.0, 1.0);
+    skim_os_draw_text_align(dc, 0, 1); // left, top
+    const m_inner = skim_os_draw_measure_text(dc, "State");
+    try testing.expect(m_inner.height > m_before.height * 1.5);
+    skim_os_draw_restore(dc);
+
+    // Fill color must be back to red.
+    skim_os_draw_fill_rect(dc, 4, 4, 20, 20);
+    // Stroke color and line width (2px, not 10px) must be back to green.
+    skim_os_draw_stroke_line(dc, 40, 20, 80, 20);
+    // Font size must be back to 12.0.
+    const m_after = skim_os_draw_measure_text(dc, "State");
+    try testing.expectApproxEqAbs(m_before.width, m_after.width, 0.5);
+    try testing.expectApproxEqAbs(m_before.height, m_after.height, 0.5);
+    skim_lin_test_offscreen_flush(os);
+
+    const fill_px = try readPixel(os, 14, 14);
+    try testing.expectEqual(Pixel{ .r = 255, .g = 0, .b = 0, .a = 255 }, fill_px);
+
+    const stroke_center = try readPixel(os, 60, 20);
+    try testing.expectEqual(Pixel{ .r = 0, .g = 255, .b = 0, .a = 255 }, stroke_center);
+
+    // With 2px stroke centered on y=20, y=24 must be untouched (unlike a 10px stroke).
+    const stroke_far = try readPixel(os, 60, 24);
+    try testing.expectEqual(@as(u8, 0), stroke_far.a);
+
+    // Text alignment restored: draw at (120, 50) with right/bottom align leaves x=122 untouched.
+    skim_os_draw_text(dc, "State", 120.0, 50.0);
+    skim_lin_test_offscreen_flush(os);
+    const right_of_anchor = try readPixel(os, 124, 46);
+    try testing.expectEqual(@as(u8, 0), right_of_anchor.a);
 }
 
 test "capabilities and screen queries are safe without DISPLAY" {
