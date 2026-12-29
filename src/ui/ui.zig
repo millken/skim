@@ -430,7 +430,6 @@ pub const Context = struct {
             .{ .x = sel.x - border_half, .y = sel.y, .w = border_hit, .h = sel.h },
             .{ .x = sel.x + sel.w - border_half, .y = sel.y, .w = border_hit, .h = sel.h },
         };
-        for (strips) |s| self.addHitRegion(s);
 
         // 8 handle squares (corners first for priority hit-testing)
         const cx = sel.x + sel.w * 0.5;
@@ -449,7 +448,6 @@ pub const Context = struct {
             .{ .handle = .w, .rect = .{ .x = sel.x - handle_half, .y = cy - handle_half, .w = handle_size, .h = handle_size } },
             .{ .handle = .e, .rect = .{ .x = rx - handle_half, .y = cy - handle_half, .w = handle_size, .h = handle_size } },
         };
-        for (handles) |hs| self.addHitRegion(hs.rect);
 
         // Determine hovered handle (corners > edge handles > border strips -> move)
         var hovered: Handle = .none;
@@ -505,12 +503,21 @@ pub const Context = struct {
             self.desired_cursor = cursor;
         }
 
+        // Register hit regions AFTER sel.* = next so dragged geometry has zero 1-frame lag
+        const final_strips = [4]Rect{
+            .{ .x = sel.x, .y = sel.y - border_half, .w = sel.w, .h = border_hit },
+            .{ .x = sel.x, .y = sel.y + sel.h - border_half, .w = sel.w, .h = border_hit },
+            .{ .x = sel.x - border_half, .y = sel.y, .w = border_hit, .h = sel.h },
+            .{ .x = sel.x + sel.w - border_half, .y = sel.y, .w = border_hit, .h = sel.h },
+        };
+        for (final_strips) |s| self.addHitRegion(s);
+
         // Draw selection border
         g.strokeColor(self.theme.selection_border);
         g.lineWidth(2.0);
         g.strokeRect(sel.x, sel.y, sel.w, sel.h);
 
-        // Draw 8 handle squares reflecting the current (possibly updated) selection rect
+        // Register and draw 8 handle squares reflecting the current (possibly updated) selection rect
         const draw_cx = sel.x + sel.w * 0.5;
         const draw_cy = sel.y + sel.h * 0.5;
         const draw_rx = sel.x + sel.w;
@@ -533,6 +540,7 @@ pub const Context = struct {
                 .w = handle_size,
                 .h = handle_size,
             };
+            self.addHitRegion(hr);
             g.fillColor(self.theme.handle_fill);
             g.fillRect(hr.x, hr.y, hr.w, hr.h);
             g.strokeColor(self.theme.selection_border);
@@ -797,6 +805,15 @@ test "Context widgets zero-alloc state machines (button, toggle, slider, resizeH
     try std.testing.expect(h.last_resize.changed);
     try std.testing.expectEqual(@as(f32, 100.0), h.sel.w);
     try std.testing.expectEqual(@as(f32, 80.0), h.sel.h);
+    // Same-frame hit regions reflect updated SE handle (200, 180), not stale (300, 250)
+    var hit_new_se = false;
+    var hit_old_se = false;
+    for (h.last_frame.hit_regions) |r| {
+        if (r.contains(200, 180)) hit_new_se = true;
+        if (r.contains(300, 250)) hit_old_se = true;
+    }
+    try std.testing.expect(hit_new_se);
+    try std.testing.expect(!hit_old_se);
     h.ui.feedMouseUp(&.{ .button = .left, .x = 120, .y = 120 });
     headless.pumpDraw(win.os_win);
 
