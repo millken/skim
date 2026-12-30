@@ -174,18 +174,18 @@ static NSCursor* skim_cursor_for_shape(uint8_t shape) {
 }
 
 /* ============================================================================
- * SkimWindow & SkimPanel (allow controllable canBecomeKeyWindow)
+ * SkimNSWindow & SkimPanel (allow controllable canBecomeKeyWindow)
  * ========================================================================= */
 
 @protocol SkimKeyWindowControl <NSObject>
 @property (nonatomic, assign) BOOL allowKeyWindow;
 @end
 
-@interface SkimWindow : NSWindow <SkimKeyWindowControl>
+@interface SkimNSWindow : NSWindow <SkimKeyWindowControl>
 @property (nonatomic, assign) BOOL allowKeyWindow;
 @end
 
-@implementation SkimWindow
+@implementation SkimNSWindow
 
 - (BOOL)canBecomeKeyWindow {
     return self.allowKeyWindow;
@@ -744,10 +744,10 @@ SkimWindow skim_os_window_create(
             }
             window = panel;
         } else {
-            SkimWindow* win = [[SkimWindow alloc] initWithContentRect:initialRect
-                                                            styleMask:styleMask
-                                                              backing:NSBackingStoreBuffered
-                                                                defer:NO];
+            SkimNSWindow* win = [[SkimNSWindow alloc] initWithContentRect:initialRect
+                                                                styleMask:styleMask
+                                                                  backing:NSBackingStoreBuffered
+                                                                    defer:NO];
             win.allowKeyWindow = YES;
             window = win;
         }
