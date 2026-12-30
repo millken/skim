@@ -24,6 +24,7 @@ typedef void* SkimWindow;
 typedef void* SkimDrawCtx;
 typedef void* SkimImage;
 typedef void* SkimTimer;
+typedef void* SkimSurface;
 
 /* ============================================================================
  * Plain-data types (matching src/types.zig extern structs)
@@ -110,6 +111,18 @@ enum {
 };
 
 enum {
+    SKIM_LINE_CAP_BUTT   = 0,
+    SKIM_LINE_CAP_ROUND  = 1,
+    SKIM_LINE_CAP_SQUARE = 2,
+};
+
+enum {
+    SKIM_LINE_JOIN_MITER = 0,
+    SKIM_LINE_JOIN_ROUND = 1,
+    SKIM_LINE_JOIN_BEVEL = 2,
+};
+
+enum {
     SKIM_ALIGN_LEFT   = 0,
     SKIM_ALIGN_TOP    = 1,
     SKIM_ALIGN_CENTER = 2,
@@ -165,6 +178,7 @@ typedef void (*SkimMovedFn)(void* ctx, float x, float y);
 typedef bool (*SkimCloseFn)(void* ctx);
 typedef void (*SkimEditCommitFn)(void* ctx, const char* text);
 typedef bool (*SkimHitTestFn)(void* ctx, float x, float y);
+typedef void (*SkimDpiChangeFn)(void* ctx, float scale);
 
 typedef struct {
     void* ctx;
@@ -184,6 +198,7 @@ typedef struct {
     SkimCloseFn on_close;
     SkimEditCommitFn on_edit_commit;
     SkimHitTestFn on_hit_test;
+    SkimDpiChangeFn on_dpi_change;
 } SkimWindowCallbacks;
 
 /* ============================================================================
@@ -194,6 +209,7 @@ void skim_os_app_init(bool accessory);
 void skim_os_app_run(void);
 void skim_os_app_quit(void);
 float skim_os_app_dpi_scale(void);
+float skim_os_app_ui_scale(void);
 const char* skim_os_app_preferred_language(void);
 void skim_os_dispatch_main(SkimDispatchFn cb, void* ctx);
 
@@ -254,6 +270,16 @@ SkimImage skim_os_image_from_rgba(
 void skim_os_image_destroy(SkimImage img);
 
 /* ============================================================================
+ * Offscreen Surface (unpremultiplied RGBA8 pixel readback)
+ * ========================================================================= */
+
+SkimSurface skim_os_surface_create(uint32_t logical_w, uint32_t logical_h, float scale);
+SkimDrawCtx skim_os_surface_begin_draw(SkimSurface surface);
+void skim_os_surface_end_draw(SkimSurface surface);
+bool skim_os_surface_copy_rgba(SkimSurface surface, uint8_t* dst, uint32_t dst_stride);
+void skim_os_surface_destroy(SkimSurface surface);
+
+/* ============================================================================
  * DrawContext (valid only during on_draw callback)
  * ========================================================================= */
 
@@ -268,10 +294,28 @@ void skim_os_draw_fill_rect(SkimDrawCtx dc, float x, float y, float w, float h);
 void skim_os_draw_fill_circle(SkimDrawCtx dc, float cx, float cy, float radius);
 void skim_os_draw_fill_ellipse(SkimDrawCtx dc, float cx, float cy, float rx, float ry);
 void skim_os_draw_fill_round_rect(SkimDrawCtx dc, float x, float y, float w, float h, float radius);
+void skim_os_draw_shadow_round_rect(
+    SkimDrawCtx dc,
+    float x,
+    float y,
+    float w,
+    float h,
+    float radius,
+    float blur,
+    float offset_x,
+    float offset_y,
+    float r,
+    float g,
+    float b,
+    float a
+);
 
 /* Stroke */
 void skim_os_draw_stroke_color(SkimDrawCtx dc, float r, float g, float b, float a);
 void skim_os_draw_line_width(SkimDrawCtx dc, float width);
+void skim_os_draw_line_cap(SkimDrawCtx dc, uint8_t cap);
+void skim_os_draw_line_join(SkimDrawCtx dc, uint8_t join);
+void skim_os_draw_line_dash(SkimDrawCtx dc, const float* dashes, uint32_t count, float offset);
 void skim_os_draw_stroke_line(SkimDrawCtx dc, float x0, float y0, float x1, float y1);
 void skim_os_draw_stroke_rect(SkimDrawCtx dc, float x, float y, float w, float h);
 void skim_os_draw_stroke_circle(SkimDrawCtx dc, float cx, float cy, float radius);

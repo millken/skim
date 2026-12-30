@@ -109,10 +109,8 @@ const OverlayState = struct {
             skim.App.quit();
         }
 
-        // 5. Commit hit regions (strips + handles + toolbar) and cursor shape
-        const res = self.ui.endFrame();
-        win.setHitRegions(res.hit_regions);
-        win.setCursor(res.cursor);
+        // 5. Commit hit regions (strips + handles + toolbar), cursor, and auto follow-up redraw
+        _ = self.ui.endFrameAndSync(win, .{});
     }
 
     pub fn onMouseDown(self: *OverlayState, win: *skim.Window, ev: skim.EvMouse) void {
@@ -144,6 +142,10 @@ const OverlayState = struct {
         if (ev.key == .escape) {
             skim.App.quit();
         }
+    }
+
+    pub fn onDpiChange(_: *OverlayState, win: *skim.Window, _: f32) void {
+        win.redraw();
     }
 
     fn onTick(self: *OverlayState) void {

@@ -305,6 +305,10 @@ float skim_os_app_dpi_scale(void) {
     return skim_win::system_dpi_scale();
 }
 
+float skim_os_app_ui_scale(void) {
+    return 1.0f;
+}
+
 const char* skim_os_app_preferred_language(void) {
     thread_local char buf[LOCALE_NAME_MAX_LENGTH * 4];
     buf[0] = '\0';

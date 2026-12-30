@@ -57,6 +57,11 @@ struct SkimGState {
     float fillR, fillG, fillB, fillA;
     float strokeR, strokeG, strokeB, strokeA;
     float lineWidth;
+    uint8_t lineCap;
+    uint8_t lineJoin;
+    CGFloat dashPattern[16];
+    uint32_t dashCount;
+    CGFloat dashOffset;
     CTFontRef font;
     float textR, textG, textB, textA;
     uint8_t hAlign;

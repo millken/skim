@@ -21,6 +21,10 @@ pub const App = struct {
         return platform.backend.appDpiScale();
     }
 
+    pub fn uiScale() f32 {
+        return platform.backend.appUiScale();
+    }
+
     pub fn preferredLanguage() [:0]const u8 {
         return platform.backend.appPreferredLanguage();
     }

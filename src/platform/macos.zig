@@ -8,6 +8,7 @@ pub const OsWindow = ?*anyopaque;
 pub const OsDrawCtx = ?*anyopaque;
 pub const OsImage = ?*anyopaque;
 pub const OsTimer = ?*anyopaque;
+pub const OsSurface = ?*anyopaque;
 
 pub const TimerFn = ?*const fn (?*anyopaque) callconv(.c) void;
 pub const DispatchFn = ?*const fn (?*anyopaque) callconv(.c) void;
@@ -22,6 +23,7 @@ pub const MovedFn = ?*const fn (?*anyopaque, f32, f32) callconv(.c) void;
 pub const CloseFn = ?*const fn (?*anyopaque) callconv(.c) bool;
 pub const EditCommitFn = ?*const fn (?*anyopaque, ?[*:0]const u8) callconv(.c) void;
 pub const HitTestFn = ?*const fn (?*anyopaque, f32, f32) callconv(.c) bool;
+pub const DpiChangeFn = ?*const fn (?*anyopaque, f32) callconv(.c) void;
 
 pub const WindowCallbacks = extern struct {
     ctx: ?*anyopaque = null,
@@ -41,12 +43,14 @@ pub const WindowCallbacks = extern struct {
     on_close: CloseFn = null,
     on_edit_commit: EditCommitFn = null,
     hit_test: HitTestFn = null,
+    on_dpi_change: DpiChangeFn = null,
 };
 
 extern "c" fn skim_os_app_init(accessory: bool) void;
 extern "c" fn skim_os_app_run() void;
 extern "c" fn skim_os_app_quit() void;
 extern "c" fn skim_os_app_dpi_scale() f32;
+extern "c" fn skim_os_app_ui_scale() f32;
 extern "c" fn skim_os_app_preferred_language() [*:0]const u8;
 extern "c" fn skim_os_dispatch_main(cb: DispatchFn, ctx: ?*anyopaque) void;
 
@@ -79,6 +83,12 @@ extern "c" fn skim_os_window_capabilities(win: OsWindow) types.PlatformCapabilit
 extern "c" fn skim_os_image_from_rgba(width: u32, height: u32, stride: u32, rgba: [*]const u8) OsImage;
 extern "c" fn skim_os_image_destroy(img: OsImage) void;
 
+extern "c" fn skim_os_surface_create(logical_w: u32, logical_h: u32, scale: f32) OsSurface;
+extern "c" fn skim_os_surface_begin_draw(surface: OsSurface) OsDrawCtx;
+extern "c" fn skim_os_surface_end_draw(surface: OsSurface) void;
+extern "c" fn skim_os_surface_copy_rgba(surface: OsSurface, dst: [*]u8, dst_stride: u32) bool;
+extern "c" fn skim_os_surface_destroy(surface: OsSurface) void;
+
 extern "c" fn skim_os_draw_get_width(dc: OsDrawCtx) f32;
 extern "c" fn skim_os_draw_get_height(dc: OsDrawCtx) f32;
 extern "c" fn skim_os_draw_dirty_rect(dc: OsDrawCtx) types.Rect;
@@ -88,8 +98,12 @@ extern "c" fn skim_os_draw_fill_rect(dc: OsDrawCtx, x: f32, y: f32, w: f32, h: f
 extern "c" fn skim_os_draw_fill_circle(dc: OsDrawCtx, cx: f32, cy: f32, radius: f32) void;
 extern "c" fn skim_os_draw_fill_ellipse(dc: OsDrawCtx, cx: f32, cy: f32, rx: f32, ry: f32) void;
 extern "c" fn skim_os_draw_fill_round_rect(dc: OsDrawCtx, x: f32, y: f32, w: f32, h: f32, radius: f32) void;
+extern "c" fn skim_os_draw_shadow_round_rect(dc: OsDrawCtx, x: f32, y: f32, w: f32, h: f32, radius: f32, blur: f32, offset_x: f32, offset_y: f32, r: f32, g: f32, b: f32, a: f32) void;
 extern "c" fn skim_os_draw_stroke_color(dc: OsDrawCtx, r: f32, g: f32, b: f32, a: f32) void;
 extern "c" fn skim_os_draw_line_width(dc: OsDrawCtx, width: f32) void;
+extern "c" fn skim_os_draw_line_cap(dc: OsDrawCtx, cap: u8) void;
+extern "c" fn skim_os_draw_line_join(dc: OsDrawCtx, join: u8) void;
+extern "c" fn skim_os_draw_line_dash(dc: OsDrawCtx, dashes: ?[*]const f32, count: u32, offset: f32) void;
 extern "c" fn skim_os_draw_stroke_line(dc: OsDrawCtx, x0: f32, y0: f32, x1: f32, y1: f32) void;
 extern "c" fn skim_os_draw_stroke_rect(dc: OsDrawCtx, x: f32, y: f32, w: f32, h: f32) void;
 extern "c" fn skim_os_draw_stroke_circle(dc: OsDrawCtx, cx: f32, cy: f32, radius: f32) void;
@@ -129,6 +143,9 @@ pub fn appQuit() void {
 }
 pub fn appDpiScale() f32 {
     return skim_os_app_dpi_scale();
+}
+pub fn appUiScale() f32 {
+    return skim_os_app_ui_scale();
 }
 pub fn appPreferredLanguage() [:0]const u8 {
     return std.mem.span(skim_os_app_preferred_language());
@@ -235,11 +252,23 @@ pub fn drawFillEllipse(dc: OsDrawCtx, cx: f32, cy: f32, rx: f32, ry: f32) void {
 pub fn drawFillRoundRect(dc: OsDrawCtx, x: f32, y: f32, w: f32, h: f32, radius: f32) void {
     skim_os_draw_fill_round_rect(dc, x, y, w, h, radius);
 }
+pub fn drawShadowRoundRect(dc: OsDrawCtx, x: f32, y: f32, w: f32, h: f32, radius: f32, blur: f32, offset_x: f32, offset_y: f32, r: f32, g: f32, b: f32, a: f32) void {
+    skim_os_draw_shadow_round_rect(dc, x, y, w, h, radius, blur, offset_x, offset_y, r, g, b, a);
+}
 pub fn drawStrokeColor(dc: OsDrawCtx, r: f32, g: f32, b: f32, a: f32) void {
     skim_os_draw_stroke_color(dc, r, g, b, a);
 }
 pub fn drawLineWidth(dc: OsDrawCtx, width: f32) void {
     skim_os_draw_line_width(dc, width);
+}
+pub fn drawLineCap(dc: OsDrawCtx, cap: u8) void {
+    skim_os_draw_line_cap(dc, cap);
+}
+pub fn drawLineJoin(dc: OsDrawCtx, join: u8) void {
+    skim_os_draw_line_join(dc, join);
+}
+pub fn drawLineDash(dc: OsDrawCtx, dashes: ?[*]const f32, count: u32, offset: f32) void {
+    skim_os_draw_line_dash(dc, dashes, count, offset);
 }
 pub fn drawStrokeLine(dc: OsDrawCtx, x0: f32, y0: f32, x1: f32, y1: f32) void {
     skim_os_draw_stroke_line(dc, x0, y0, x1, y1);
@@ -321,4 +350,20 @@ pub fn drawImage(dc: OsDrawCtx, img: OsImage, x: f32, y: f32) void {
 }
 pub fn drawImageRect(dc: OsDrawCtx, img: OsImage, src: types.Rect, dst: types.Rect) void {
     skim_os_draw_image_rect(dc, img, src, dst);
+}
+
+pub fn surfaceCreate(logical_w: u32, logical_h: u32, scale: f32) OsSurface {
+    return skim_os_surface_create(logical_w, logical_h, scale);
+}
+pub fn surfaceBeginDraw(surface: OsSurface) OsDrawCtx {
+    return skim_os_surface_begin_draw(surface);
+}
+pub fn surfaceEndDraw(surface: OsSurface) void {
+    skim_os_surface_end_draw(surface);
+}
+pub fn surfaceCopyRGBA(surface: OsSurface, dst: [*]u8, dst_stride: u32) bool {
+    return skim_os_surface_copy_rgba(surface, dst, dst_stride);
+}
+pub fn surfaceDestroy(surface: OsSurface) void {
+    skim_os_surface_destroy(surface);
 }

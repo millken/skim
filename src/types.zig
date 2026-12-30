@@ -93,6 +93,32 @@ pub const Rect = extern struct {
         };
     }
 
+    /// Convert logical points to rounded physical pixels (for exact screenshot crops).
+    pub fn toPhysical(self: Rect, scale: f32) Rect {
+        const s = if (scale > 0) scale else 1;
+        const x0 = @round(self.x * s);
+        const y0 = @round(self.y * s);
+        const x1 = @round((self.x + self.w) * s);
+        const y1 = @round((self.y + self.h) * s);
+        return .{
+            .x = x0,
+            .y = y0,
+            .w = @max(0, x1 - x0),
+            .h = @max(0, y1 - y0),
+        };
+    }
+
+    /// Convert physical pixels back to logical points.
+    pub fn fromPhysical(self: Rect, scale: f32) Rect {
+        const s = if (scale > 0) scale else 1;
+        return .{
+            .x = self.x / s,
+            .y = self.y / s,
+            .w = self.w / s,
+            .h = self.h / s,
+        };
+    }
+
     /// Convert logical points to physical pixels floored to even integers (for video encoders).
     pub fn toPhysicalEven(self: Rect, scale: f32) Rect {
         const s = if (scale > 0) scale else 1;
@@ -166,6 +192,18 @@ pub const Align = enum(u8) {
     right,
     bottom,
     fill,
+};
+
+pub const LineCap = enum(u8) {
+    butt = 0,
+    round = 1,
+    square = 2,
+};
+
+pub const LineJoin = enum(u8) {
+    miter = 0,
+    round = 1,
+    bevel = 2,
 };
 
 pub const Key = enum(u16) {
@@ -336,10 +374,19 @@ test "Rect cuts and splits" {
     try std.testing.expectEqual(Rect{ .x = 50, .y = 55, .w = 120, .h = 35 }, v[1]);
 }
 
-test "Rect toPhysicalEven" {
+test "Rect toPhysical, fromPhysical, and toPhysicalEven" {
     const r: Rect = .{ .x = 10.4, .y = 21.1, .w = 100.9, .h = 51.4 };
     try std.testing.expectEqual(Rect{ .x = 20, .y = 42, .w = 200, .h = 102 }, r.toPhysicalEven(2.0));
     try std.testing.expectEqual(Rect{ .x = 10, .y = 20, .w = 100, .h = 50 }, r.toPhysicalEven(1.0));
+
+    const exact: Rect = .{ .x = 10, .y = 20, .w = 101, .h = 51 };
+    try std.testing.expectEqual(Rect{ .x = 10, .y = 20, .w = 101, .h = 51 }, exact.toPhysical(1.0));
+    try std.testing.expectEqual(Rect{ .x = 13, .y = 25, .w = 126, .h = 64 }, exact.toPhysical(1.25));
+    try std.testing.expectEqual(Rect{ .x = 15, .y = 30, .w = 152, .h = 77 }, exact.toPhysical(1.5));
+    try std.testing.expectEqual(Rect{ .x = 20, .y = 40, .w = 202, .h = 102 }, exact.toPhysical(2.0));
+
+    const phys: Rect = .{ .x = 20, .y = 40, .w = 202, .h = 102 };
+    try std.testing.expectEqual(exact, phys.fromPhysical(2.0));
 }
 
 test "Color hex and WindowFlags bit layout" {

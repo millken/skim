@@ -34,6 +34,7 @@ typedef struct {
     int last_h;
     int pend_w;
     int pend_h;
+    int last_scale;
     guint resize_idle;
 
     uint8_t cursor_shape;
@@ -503,12 +504,32 @@ static gboolean on_win_configure(GtkWidget* widget, GdkEventConfigure* e, gpoint
 }
 
 static void on_win_realize(GtkWidget* widget, gpointer user) {
-    (void)widget;
     SkimWin* w = (SkimWin*)user;
     if (!w) return;
+    w->last_scale = gtk_widget_get_scale_factor(widget);
+    if (w->last_scale <= 0) w->last_scale = 1;
     skim_lin_apply_cursor(w);
     if (w->hit_mode >= 0) {
         skim_lin_apply_hit_regions(w);
+    }
+}
+
+static void on_win_scale_factor(GObject* obj, GParamSpec* pspec, gpointer user) {
+    (void)pspec;
+    SkimWin* w = (SkimWin*)user;
+    if (!w) return;
+    int scale = gtk_widget_get_scale_factor(GTK_WIDGET(obj));
+    if (scale <= 0) scale = 1;
+    if (scale == w->last_scale) return;
+    w->last_scale = scale;
+    if (w->hit_mode >= 0 || w->edit_active) {
+        skim_lin_apply_hit_regions(w);
+    }
+    if (w->area) {
+        gtk_widget_queue_draw(w->area);
+    }
+    if (w->cbs.on_dpi_change) {
+        w->cbs.on_dpi_change(w->cbs.ctx, (float)scale);
     }
 }
 
@@ -649,6 +670,7 @@ SkimWindow skim_os_window_create(
     g_signal_connect(win, "delete-event", G_CALLBACK(on_win_delete), w);
     g_signal_connect(win, "configure-event", G_CALLBACK(on_win_configure), w);
     g_signal_connect(win, "realize", G_CALLBACK(on_win_realize), w);
+    g_signal_connect(win, "notify::scale-factor", G_CALLBACK(on_win_scale_factor), w);
     g_signal_connect(win, "map-event", G_CALLBACK(on_win_map), w);
 
     g_signal_connect(w->area, "draw", G_CALLBACK(on_draw_cb), w);

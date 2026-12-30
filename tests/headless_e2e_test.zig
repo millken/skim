@@ -447,3 +447,369 @@ test "E2E: Image.fromRGBA + drawImageRect + measureText" {
     }
     try std.testing.expect(saw_image_rect);
 }
+
+test "E2E: WeChat-style screenshot overlay workflow (select, cutout, icon toolbar, annotations, IME, undo)" {
+    headless.reset();
+    defer headless.reset();
+
+    const Tool = enum { none, rect, arrow, text };
+
+    const Icons = struct {
+        fn rect(g: *skim.DrawContext, r: skim.Rect, col: skim.Color) void {
+            g.strokeColor(col);
+            g.strokeRoundRect(r.x, r.y, r.w, r.h, 2.0);
+        }
+        fn arrow(g: *skim.DrawContext, r: skim.Rect, col: skim.Color) void {
+            g.strokeColor(col);
+            g.strokeLine(r.x, r.y + r.h, r.x + r.w, r.y);
+        }
+        fn text(g: *skim.DrawContext, r: skim.Rect, col: skim.Color) void {
+            g.strokeColor(col);
+            g.strokeLine(r.x, r.y, r.x + r.w, r.y);
+            g.strokeLine(r.x + r.w * 0.5, r.y, r.x + r.w * 0.5, r.y + r.h);
+        }
+        fn undo(g: *skim.DrawContext, r: skim.Rect, col: skim.Color) void {
+            g.strokeColor(col);
+            g.strokeLine(r.x, r.y + r.h * 0.5, r.x + r.w, r.y + r.h * 0.5);
+        }
+    };
+
+    const Overlay = struct {
+        ui: skim.ui.Context = skim.ui.Context.init(),
+        ready: bool = false,
+        dragging_sel: bool = false,
+        sel_origin: skim.Point = .{},
+        sel: skim.Rect = .{},
+        tool: Tool = .none,
+        ann_count: usize = 0,
+        last_text: [32]u8 = @splat(0),
+        last_text_len: usize = 0,
+        pending_redraw: bool = false,
+        tb_rects: [4]skim.Rect = .{
+            .{ .x = 200, .y = 320, .w = 30, .h = 30 },
+            .{ .x = 232, .y = 320, .w = 30, .h = 30 },
+            .{ .x = 264, .y = 320, .w = 30, .h = 30 },
+            .{ .x = 296, .y = 320, .w = 30, .h = 30 },
+        },
+
+        pub fn onDraw(self: *@This(), win: *skim.Window, g: *skim.DrawContext) void {
+            self.ui.beginFrame();
+            self.pending_redraw = false;
+
+            g.fillColor(skim.Color.rgba(0, 0, 0, 0.45));
+            g.fillRect(0, 0, g.getWidth(), g.getHeight());
+
+            if (self.ready) {
+                g.clearRect(self.sel.x, self.sel.y, self.sel.w, self.sel.h);
+                g.save();
+                g.clipRect(self.sel.x, self.sel.y, self.sel.w, self.sel.h);
+                if (self.ann_count > 0) {
+                    g.strokeColor(skim.Color.hex(0xFA5151));
+                    g.strokeRect(self.sel.x + 12, self.sel.y + 12, 40, 30);
+                }
+                g.restore();
+                _ = self.ui.resizeHandles(g, "sel", &self.sel, .{ .x = 0, .y = 0, .w = 800, .h = 600 }, .{ .width = 32, .height = 32 });
+
+                if (self.ui.iconButton(g, "t_rect", self.tb_rects[0], .{ .selected = self.tool == .rect }, Icons.rect)) {
+                    self.tool = if (self.tool == .rect) .none else .rect;
+                    self.pending_redraw = true;
+                }
+                if (self.ui.iconButton(g, "t_arrow", self.tb_rects[1], .{ .selected = self.tool == .arrow }, Icons.arrow)) {
+                    self.tool = if (self.tool == .arrow) .none else .arrow;
+                    self.pending_redraw = true;
+                }
+                if (self.ui.iconButton(g, "t_text", self.tb_rects[2], .{ .selected = self.tool == .text }, Icons.text)) {
+                    self.tool = if (self.tool == .text) .none else .text;
+                    self.pending_redraw = true;
+                }
+                if (self.ui.iconButton(g, "t_undo", self.tb_rects[3], .{ .disabled = self.ann_count == 0 }, Icons.undo)) {
+                    if (self.ann_count > 0) self.ann_count -= 1;
+                    self.pending_redraw = true;
+                }
+            }
+            const res = self.ui.endFrame();
+            win.setCursor(if (res.cursor != .arrow) res.cursor else .crosshair);
+            if (self.pending_redraw) win.redraw();
+        }
+
+        pub fn onMouseDown(self: *@This(), win: *skim.Window, ev: skim.EvMouse) void {
+            self.ui.feedMouseDown(&ev);
+            if (!self.ready) {
+                self.dragging_sel = true;
+                self.sel_origin = .{ .x = ev.x, .y = ev.y };
+            } else if (self.sel.contains(ev.x, ev.y)) {
+                if (self.tool == .text) {
+                    win.beginTextEdit(.{ .x = ev.x, .y = ev.y, .w = 120, .h = 26 }, "");
+                } else if (self.tool != .none) {
+                    self.ann_count += 1;
+                }
+            }
+            win.redraw();
+        }
+
+        pub fn onMouseDrag(self: *@This(), win: *skim.Window, ev: skim.EvMouse) void {
+            self.ui.feedMouseDrag(&ev);
+            if (self.dragging_sel) {
+                self.sel = .{
+                    .x = @min(self.sel_origin.x, ev.x),
+                    .y = @min(self.sel_origin.y, ev.y),
+                    .w = @abs(ev.x - self.sel_origin.x),
+                    .h = @abs(ev.y - self.sel_origin.y),
+                };
+            }
+            win.redraw();
+        }
+
+        pub fn onMouseUp(self: *@This(), win: *skim.Window, ev: skim.EvMouse) void {
+            self.ui.feedMouseUp(&ev);
+            if (self.dragging_sel) {
+                self.dragging_sel = false;
+                if (self.sel.w >= 6 and self.sel.h >= 6) self.ready = true;
+            }
+            win.redraw();
+        }
+
+        pub fn onEditCommit(self: *@This(), win: *skim.Window, text: []const u8) void {
+            const n = @min(text.len, self.last_text.len);
+            @memcpy(self.last_text[0..n], text[0..n]);
+            self.last_text_len = n;
+            self.ann_count += 1;
+            win.redraw();
+        }
+    };
+
+    var st: Overlay = .{};
+    const win = try skim.Window.create(std.testing.allocator, .{
+        .title = "shot-e2e",
+        .frame = .{ .x = 0, .y = 0, .w = 800, .h = 600 },
+        .flags = .{
+            .border = false,
+            .title = false,
+            .resizable = false,
+            .transparent = true,
+            .always_on_top = true,
+            .exclude_from_capture = true,
+            .no_shadow = true,
+        },
+    }, &st);
+    defer win.destroy();
+
+    // 1. Rubber-band selection
+    headless.pumpDraw(win.os_win);
+    try std.testing.expectEqual(skim.CursorShape.crosshair, headless.lastCursor(win.os_win));
+    headless.simulateMouseDown(win.os_win, .left, 100, 100, 100, 100, 1, .{});
+    headless.simulateMouseDrag(win.os_win, .left, 350, 310, 100, 100, 1, .{});
+    headless.simulateMouseUp(win.os_win, .left, 350, 310, 350, 310, 1, .{});
+    headless.pumpDraw(win.os_win);
+    try std.testing.expect(st.ready);
+    try std.testing.expectEqual(skim.Rect{ .x = 100, .y = 100, .w = 250, .h = 210 }, st.sel);
+
+    // Confirm transparent cutout recorded
+    var saw_clear = false;
+    for (headless.recordedOps(win.os_win)) |op| {
+        if (op.kind == .clear_rect and op.rect.x == 100 and op.rect.y == 100) saw_clear = true;
+    }
+    try std.testing.expect(saw_clear);
+
+    // 2. Click rect icon button -> tool switches to .rect
+    headless.simulateMouseDown(win.os_win, .left, 215, 335, 215, 335, 1, .{});
+    headless.pumpDraw(win.os_win);
+    headless.simulateMouseUp(win.os_win, .left, 215, 335, 215, 335, 1, .{});
+    headless.pumpDraw(win.os_win);
+    try std.testing.expectEqual(Tool.rect, st.tool);
+
+    // 3. Draw an annotation inside sel
+    headless.simulateMouseDown(win.os_win, .left, 160, 160, 160, 160, 1, .{});
+    headless.simulateMouseUp(win.os_win, .left, 220, 220, 160, 160, 1, .{});
+    headless.pumpDraw(win.os_win);
+    try std.testing.expectEqual(@as(usize, 1), st.ann_count);
+
+    // 4. Click text icon button + trigger inline IME + commit UTF-8 text
+    headless.simulateMouseDown(win.os_win, .left, 279, 335, 279, 335, 1, .{});
+    headless.pumpDraw(win.os_win);
+    headless.simulateMouseUp(win.os_win, .left, 279, 335, 279, 335, 1, .{});
+    headless.pumpDraw(win.os_win);
+    try std.testing.expectEqual(Tool.text, st.tool);
+
+    headless.simulateMouseDown(win.os_win, .left, 150, 150, 150, 150, 1, .{});
+    try std.testing.expect(headless.isTextEditActive(win.os_win));
+    headless.simulateCommitTextEdit(win.os_win, "截图标注");
+    try std.testing.expectEqualStrings("截图标注", st.last_text[0..st.last_text_len]);
+    try std.testing.expectEqual(@as(usize, 2), st.ann_count);
+
+    // 5. Click undo icon button twice -> back to 0
+    for (0..2) |_| {
+        headless.simulateMouseDown(win.os_win, .left, 311, 335, 311, 335, 1, .{});
+        headless.pumpDraw(win.os_win);
+        headless.simulateMouseUp(win.os_win, .left, 311, 335, 311, 335, 1, .{});
+        headless.pumpDraw(win.os_win);
+    }
+    try std.testing.expectEqual(@as(usize, 0), st.ann_count);
+
+    // Disabled undo does not go negative
+    headless.simulateMouseDown(win.os_win, .left, 311, 335, 311, 335, 1, .{});
+    headless.pumpDraw(win.os_win);
+    headless.simulateMouseUp(win.os_win, .left, 311, 335, 311, 335, 1, .{});
+    headless.pumpDraw(win.os_win);
+    try std.testing.expectEqual(@as(usize, 0), st.ann_count);
+}
+
+test "E2E: stroke style (lineCap, lineJoin, lineDash) and shadowRoundRect ops" {
+    headless.reset();
+    defer headless.reset();
+
+    const State = struct {
+        pub fn onDraw(_: *@This(), _: *skim.Window, g: *skim.DrawContext) void {
+            g.shadowRoundRect(.{ .x = 20, .y = 20, .w = 120, .h = 60 }, 8.0, 14.0, 0.0, 4.0, skim.Color.rgba(0, 0, 0, 0.25));
+            g.save();
+            g.lineCap(.round);
+            g.lineJoin(.bevel);
+            g.lineDash(&.{ 6.0, 4.0 }, 2.0);
+            g.strokeRect(20, 20, 120, 60);
+            g.restore();
+            g.lineDash(&.{}, 0.0);
+        }
+    };
+
+    var st: State = .{};
+    const win = try skim.Window.create(std.testing.allocator, .{
+        .title = "style-shadow-test",
+        .frame = .{ .x = 0, .y = 0, .w = 320, .h = 200 },
+    }, &st);
+    defer win.destroy();
+
+    headless.pumpDraw(win.os_win);
+    const ops = headless.recordedOps(win.os_win);
+
+    var saw_shadow = false;
+    var saw_cap = false;
+    var saw_join = false;
+    var saw_dash_on = false;
+    var saw_dash_off = false;
+    for (ops) |op| {
+        switch (op.kind) {
+            .shadow_round_rect => {
+                saw_shadow = true;
+                try std.testing.expectApproxEqAbs(@as(f32, 8.0), op.a, 0.001);
+                try std.testing.expectApproxEqAbs(@as(f32, 14.0), op.b, 0.001);
+                try std.testing.expectApproxEqAbs(@as(f32, 4.0), op.d, 0.001);
+            },
+            .line_cap => {
+                saw_cap = true;
+                try std.testing.expectEqual(@backingInt(skim.LineCap.round), op.h_align);
+            },
+            .line_join => {
+                saw_join = true;
+                try std.testing.expectEqual(@backingInt(skim.LineJoin.bevel), op.h_align);
+            },
+            .line_dash => {
+                if (op.stops_count == 2) saw_dash_on = true;
+                if (op.stops_count == 0) saw_dash_off = true;
+            },
+            else => {},
+        }
+    }
+    try std.testing.expect(saw_shadow);
+    try std.testing.expect(saw_cap);
+    try std.testing.expect(saw_join);
+    try std.testing.expect(saw_dash_on);
+    try std.testing.expect(saw_dash_off);
+}
+
+test "E2E: dynamic DPI change callback and physical pixel conversions" {
+    headless.reset();
+    defer headless.reset();
+
+    const State = struct {
+        dpi_events: u32 = 0,
+        last_scale: f32 = 1.0,
+        draws: u32 = 0,
+
+        pub fn onDraw(self: *@This(), _: *skim.Window, _: *skim.DrawContext) void {
+            self.draws += 1;
+        }
+
+        pub fn onDpiChange(self: *@This(), _: *skim.Window, scale: f32) void {
+            self.dpi_events += 1;
+            self.last_scale = scale;
+        }
+    };
+
+    var st: State = .{};
+    const win = try skim.Window.create(std.testing.allocator, .{
+        .title = "dpi-test",
+        .frame = .{ .x = 0, .y = 0, .w = 400, .h = 300 },
+    }, &st);
+    defer win.destroy();
+
+    headless.setWindowDpiScale(win.os_win, 1.0);
+    try std.testing.expectEqual(@as(f32, 1.0), win.dpiScale());
+    headless.pumpDraw(win.os_win);
+    try std.testing.expectEqual(@as(u32, 1), st.draws);
+
+    // Same scale does not emit redundant callback
+    headless.simulateDpiChange(win.os_win, 1.0);
+    try std.testing.expectEqual(@as(u32, 0), st.dpi_events);
+
+    // Move to 1.5x monitor -> fires onDpiChange and schedules full redraw
+    headless.simulateDpiChange(win.os_win, 1.5);
+    try std.testing.expectEqual(@as(u32, 1), st.dpi_events);
+    try std.testing.expectEqual(@as(f32, 1.5), st.last_scale);
+    try std.testing.expectEqual(@as(f32, 1.5), win.dpiScale());
+    try std.testing.expect(headless.pendingRedrawRect(win.os_win) != null);
+    headless.pumpDraw(win.os_win);
+    try std.testing.expectEqual(@as(u32, 2), st.draws);
+
+    // Exact vs even physical pixel conversions
+    const sel: skim.Rect = .{ .x = 10, .y = 20, .w = 101, .h = 51 };
+    try std.testing.expectEqual(skim.Rect{ .x = 15, .y = 30, .w = 152, .h = 77 }, sel.toPhysical(1.5));
+    try std.testing.expectEqual(skim.Rect{ .x = 14, .y = 30, .w = 150, .h = 76 }, sel.toPhysicalEven(1.5));
+    try std.testing.expectEqual(sel, sel.toPhysical(2.0).fromPhysical(2.0));
+}
+
+test "E2E: offscreen Surface supports HiDPI draw, image blit, and RGBA readback" {
+    headless.reset();
+    defer headless.reset();
+
+    const surf = try skim.Surface.create(std.testing.allocator, 100, 60, 2.0);
+    defer surf.destroy();
+    const psize = surf.physicalSize();
+    try std.testing.expectEqual(@as(u32, 200), psize.width);
+    try std.testing.expectEqual(@as(u32, 120), psize.height);
+
+    // 2x2 red/green/blue/white image
+    const src_rgba = [_]u8{
+        255, 0, 0,   255, 0,   255, 0,   255,
+        0,   0, 255, 255, 255, 255, 255, 255,
+    };
+    const img = try skim.Image.fromRGBA(std.testing.allocator, 2, 2, &src_rgba);
+    defer img.destroy();
+
+    const g = surf.beginDraw() orelse return error.BeginDrawFailed;
+    g.drawImageRect(img, .{ .x = 0, .y = 0, .w = 2, .h = 2 }, .{ .x = 0, .y = 0, .w = 100, .h = 60 });
+    g.fillColor(skim.Color.rgba(1.0, 0.5, 0.0, 1.0));
+    g.fillRect(40, 20, 20, 20);
+    g.strokeColor(skim.Color.hex(0x07C160));
+    g.lineWidth(3.0);
+    g.strokeRect(10, 10, 80, 40);
+    surf.endDraw();
+
+    const rgba = try surf.readRGBAAlloc(std.testing.allocator);
+    defer std.testing.allocator.free(rgba);
+    try std.testing.expectEqual(@as(usize, 200 * 120 * 4), rgba.len);
+
+    // Top-left quadrant comes from red pixel (0,0)
+    try std.testing.expectEqualSlices(u8, &.{ 255, 0, 0, 255 }, rgba[0..4]);
+    // Center (logical 50,30 -> physical 100,60) covered by orange fillRect
+    const mid = (60 * 200 + 100) * 4;
+    try std.testing.expectEqual(@as(u8, 255), rgba[mid + 0]);
+    try std.testing.expectEqual(@as(u8, 128), rgba[mid + 1]);
+    try std.testing.expectEqual(@as(u8, 0), rgba[mid + 2]);
+    try std.testing.expectEqual(@as(u8, 255), rgba[mid + 3]);
+
+    var saw_stroke = false;
+    for (headless.surfaceRecordedOps(surf.os_surface)) |op| {
+        if (op.kind == .stroke_rect) saw_stroke = true;
+    }
+    try std.testing.expect(saw_stroke);
+}

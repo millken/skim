@@ -36,6 +36,7 @@ const ScreenInfo = extern struct {
 };
 
 extern "c" fn skim_lin_test_offscreen_create(width: i32, height: i32) ?*anyopaque;
+extern "c" fn skim_lin_test_offscreen_create_scaled(width: i32, height: i32, scale: f64) ?*anyopaque;
 extern "c" fn skim_lin_test_offscreen_dc(handle: ?*anyopaque) ?*anyopaque;
 extern "c" fn skim_lin_test_offscreen_flush(handle: ?*anyopaque) void;
 extern "c" fn skim_lin_test_offscreen_read_pixel(
@@ -49,6 +50,12 @@ extern "c" fn skim_lin_test_offscreen_read_pixel(
 ) bool;
 extern "c" fn skim_lin_test_offscreen_destroy(handle: ?*anyopaque) void;
 
+extern "c" fn skim_os_surface_create(logical_w: u32, logical_h: u32, scale: f32) ?*anyopaque;
+extern "c" fn skim_os_surface_begin_draw(surface: ?*anyopaque) ?*anyopaque;
+extern "c" fn skim_os_surface_end_draw(surface: ?*anyopaque) void;
+extern "c" fn skim_os_surface_copy_rgba(surface: ?*anyopaque, dst: [*]u8, dst_stride: u32) bool;
+extern "c" fn skim_os_surface_destroy(surface: ?*anyopaque) void;
+
 extern "c" fn skim_os_draw_get_width(dc: ?*anyopaque) f32;
 extern "c" fn skim_os_draw_get_height(dc: ?*anyopaque) f32;
 extern "c" fn skim_os_draw_dirty_rect(dc: ?*anyopaque) Rect;
@@ -56,8 +63,26 @@ extern "c" fn skim_os_draw_clear_rect(dc: ?*anyopaque, x: f32, y: f32, w: f32, h
 extern "c" fn skim_os_draw_fill_color(dc: ?*anyopaque, r: f32, g: f32, b: f32, a: f32) void;
 extern "c" fn skim_os_draw_fill_rect(dc: ?*anyopaque, x: f32, y: f32, w: f32, h: f32) void;
 extern "c" fn skim_os_draw_fill_round_rect(dc: ?*anyopaque, x: f32, y: f32, w: f32, h: f32, radius: f32) void;
+extern "c" fn skim_os_draw_shadow_round_rect(
+    dc: ?*anyopaque,
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    radius: f32,
+    blur: f32,
+    offset_x: f32,
+    offset_y: f32,
+    r: f32,
+    g: f32,
+    b: f32,
+    a: f32,
+) void;
 extern "c" fn skim_os_draw_stroke_color(dc: ?*anyopaque, r: f32, g: f32, b: f32, a: f32) void;
 extern "c" fn skim_os_draw_line_width(dc: ?*anyopaque, width: f32) void;
+extern "c" fn skim_os_draw_line_cap(dc: ?*anyopaque, cap: u8) void;
+extern "c" fn skim_os_draw_line_join(dc: ?*anyopaque, join: u8) void;
+extern "c" fn skim_os_draw_line_dash(dc: ?*anyopaque, dashes: ?[*]const f32, count: u32, offset: f32) void;
 extern "c" fn skim_os_draw_stroke_line(dc: ?*anyopaque, x0: f32, y0: f32, x1: f32, y1: f32) void;
 extern "c" fn skim_os_draw_stroke_round_rect(dc: ?*anyopaque, x: f32, y: f32, w: f32, h: f32, radius: f32) void;
 extern "c" fn skim_os_draw_path_begin(dc: ?*anyopaque) void;
@@ -291,6 +316,95 @@ test "save and restore preserve fill, stroke, line width, font, and align state"
     try testing.expectEqual(@as(u8, 0), right_of_anchor.a);
 }
 
+test "lineCap, lineJoin, lineDash and save/restore semantics" {
+    const os = skim_lin_test_offscreen_create(160, 100);
+    try testing.expect(os != null);
+    defer skim_lin_test_offscreen_destroy(os);
+    const dc = skim_lin_test_offscreen_dc(os);
+    try testing.expect(dc != null);
+
+    skim_os_draw_stroke_color(dc, 0.0, 1.0, 0.0, 1.0);
+    skim_os_draw_line_width(dc, 4.0);
+
+    // Dashed stroke inside save/restore: dash=10, gap=10
+    const dashes = [_]f32{ 10.0, 10.0 };
+    skim_os_draw_save(dc);
+    skim_os_draw_line_cap(dc, 1); // round
+    skim_os_draw_line_join(dc, 1); // round
+    skim_os_draw_line_dash(dc, &dashes, dashes.len, 0.0);
+    skim_os_draw_stroke_line(dc, 10.0, 20.0, 70.0, 20.0);
+    skim_os_draw_restore(dc);
+
+    // Solid stroke after restore must paint across the gap coordinate
+    skim_os_draw_stroke_line(dc, 10.0, 50.0, 70.0, 50.0);
+    skim_lin_test_offscreen_flush(os);
+
+    const dash_on = try readPixel(os, 15, 20);
+    try testing.expectEqual(@as(u8, 255), dash_on.a);
+    // With round caps (radius 2px), middle of gap [22, 28] at x=25 is empty
+    const dash_gap = try readPixel(os, 25, 20);
+    try testing.expectEqual(@as(u8, 0), dash_gap.a);
+
+    const solid_after = try readPixel(os, 25, 50);
+    try testing.expectEqual(@as(u8, 255), solid_after.a);
+}
+
+test "shadowRoundRect produces smooth Gaussian alpha falloff" {
+    const os = skim_lin_test_offscreen_create(200, 160);
+    try testing.expect(os != null);
+    defer skim_lin_test_offscreen_destroy(os);
+    const dc = skim_lin_test_offscreen_dc(os);
+    try testing.expect(dc != null);
+
+    skim_os_draw_shadow_round_rect(dc, 60.0, 50.0, 80.0, 50.0, 8.0, 14.0, 0.0, 4.0, 0.0, 0.0, 0.0, 0.5);
+    skim_lin_test_offscreen_flush(os);
+
+    const inside = try readPixel(os, 100, 78);
+    const near_below = try readPixel(os, 100, 105);
+    const mid_below = try readPixel(os, 100, 112);
+    const far_outside = try readPixel(os, 100, 155);
+
+    try testing.expect(inside.a > 100);
+    try testing.expect(near_below.a > mid_below.a);
+    try testing.expect(mid_below.a > 0);
+    try testing.expectEqual(@as(u8, 0), far_outside.a);
+}
+
+test "HiDPI 2x surface renders crisp physical-resolution shadow and clearRect" {
+    // 100x80 logical points at 2.0x -> 200x160 physical pixels
+    const os = skim_lin_test_offscreen_create_scaled(100, 80, 2.0);
+    try testing.expect(os != null);
+    defer skim_lin_test_offscreen_destroy(os);
+    const dc = skim_lin_test_offscreen_dc(os);
+    try testing.expect(dc != null);
+
+    // Logical dimensions remain 100x80
+    try testing.expectApproxEqAbs(@as(f32, 100.0), skim_os_draw_get_width(dc), 0.01);
+    try testing.expectApproxEqAbs(@as(f32, 80.0), skim_os_draw_get_height(dc), 0.01);
+
+    // Shadow in logical coords (30, 20, 40, 25) -> physical (60, 40, 80, 50)
+    skim_os_draw_shadow_round_rect(dc, 30.0, 20.0, 40.0, 25.0, 4.0, 12.0, 0.0, 2.0, 0.0, 0.0, 0.0, 0.6);
+    // Cut out a logical hole (35, 25, 10, 10) -> physical (70, 50, 20, 20)
+    skim_os_draw_clear_rect(dc, 35.0, 25.0, 10.0, 10.0);
+    skim_lin_test_offscreen_flush(os);
+
+    // Inside physical hole -> alpha 0
+    const hole_px = try readPixel(os, 80, 60);
+    try testing.expectEqual(@as(u8, 0), hole_px.a);
+
+    // Just outside physical hole at x=91 (logical 45.5) -> shadow intact
+    const beside_hole = try readPixel(os, 91, 60);
+    try testing.expect(beside_hole.a > 120);
+
+    // Adjacent physical pixels below shadow bottom edge (y=94 vs y=95..100) show smooth 2x falloff
+    const p1 = try readPixel(os, 100, 96);
+    const p2 = try readPixel(os, 100, 100);
+    const p3 = try readPixel(os, 100, 106);
+    try testing.expect(p1.a > p2.a);
+    try testing.expect(p2.a > p3.a);
+    try testing.expect(p3.a > 0);
+}
+
 test "capabilities and screen queries are safe without DISPLAY" {
     const caps = skim_os_capabilities();
     try testing.expect(caps.hit_regions_supported);
@@ -308,4 +422,48 @@ test "capabilities and screen queries are safe without DISPLAY" {
     } else {
         try testing.expect(written >= 1 and written <= buf.len);
     }
+}
+
+test "skim_os_surface HiDPI offscreen render, image blit, and unpremultiplied RGBA copy" {
+    const surf = skim_os_surface_create(100, 60, 2.0);
+    try testing.expect(surf != null);
+    defer skim_os_surface_destroy(surf);
+
+    const src_rgba = [_]u8{
+        20, 40,  200, 255, 200, 30,  30,  255,
+        30, 200, 40,  255, 240, 240, 240, 255,
+    };
+    const img = skim_os_image_from_rgba(2, 2, 8, &src_rgba);
+    try testing.expect(img != null);
+    defer skim_os_image_destroy(img);
+
+    const dc = skim_os_surface_begin_draw(surf);
+    try testing.expect(dc != null);
+    try testing.expectApproxEqAbs(@as(f32, 100.0), skim_os_draw_get_width(dc), 0.01);
+    try testing.expectApproxEqAbs(@as(f32, 60.0), skim_os_draw_get_height(dc), 0.01);
+
+    // Draw background image stretched to fill surface, then semi-transparent green overlay
+    skim_os_draw_image_rect(dc, img, .{ .x = 0, .y = 0, .w = 2, .h = 2 }, .{ .x = 0, .y = 0, .w = 100, .h = 60 });
+    skim_os_draw_fill_color(dc, 0.0, 1.0, 0.0, 0.5);
+    skim_os_draw_fill_rect(dc, 40.0, 20.0, 20.0, 20.0);
+    skim_os_surface_end_draw(surf);
+
+    const phys_w: usize = 200;
+    const phys_h: usize = 120;
+    const buf = try testing.allocator.alloc(u8, phys_w * phys_h * 4);
+    defer testing.allocator.free(buf);
+    try testing.expect(skim_os_surface_copy_rgba(surf, buf.ptr, @intCast(phys_w * 4)));
+
+    // Top-left physical pixel (10,10) -> blue image quadrant (20, 40, 200, 255)
+    const tl = (10 * phys_w + 10) * 4;
+    try testing.expectEqual(@as(u8, 20), buf[tl + 0]);
+    try testing.expectEqual(@as(u8, 40), buf[tl + 1]);
+    try testing.expectEqual(@as(u8, 200), buf[tl + 2]);
+    try testing.expectEqual(@as(u8, 255), buf[tl + 3]);
+
+    // Inside green 50% overlay at (logical 45,25 -> physical 90,50, over blue bg)
+    const ov = (50 * phys_w + 90) * 4;
+    try testing.expect(buf[ov + 1] > buf[ov + 0]);
+    try testing.expect(buf[ov + 1] > 130);
+    try testing.expectEqual(@as(u8, 255), buf[ov + 3]);
 }

@@ -159,6 +159,11 @@ struct DrawState {
     float fill_r, fill_g, fill_b, fill_a;
     float stroke_r, stroke_g, stroke_b, stroke_a;
     float line_width;
+    uint8_t line_cap;
+    uint8_t line_join;
+    float dash_pattern[16];
+    uint32_t dash_count;
+    float dash_offset;
     float text_r, text_g, text_b, text_a;
     uint8_t h_align;
     uint8_t v_align;
@@ -170,6 +175,8 @@ struct DrawState {
 struct SkimWinDrawCtx {
     ID2D1RenderTarget* rt = nullptr;
     ID2D1SolidColorBrush* solid_brush = nullptr;
+    ID2D1StrokeStyle* stroke_style = nullptr;
+    bool stroke_style_dirty = true;
     IDWriteTextFormat* text_format = nullptr;
     std::wstring format_family;
     float format_size = 0.0f;
@@ -182,6 +189,11 @@ struct SkimWinDrawCtx {
     float fill_r = 0.0f, fill_g = 0.0f, fill_b = 0.0f, fill_a = 1.0f;
     float stroke_r = 0.0f, stroke_g = 0.0f, stroke_b = 0.0f, stroke_a = 1.0f;
     float line_width = 1.0f;
+    uint8_t line_cap = SKIM_LINE_CAP_BUTT;
+    uint8_t line_join = SKIM_LINE_JOIN_MITER;
+    float dash_pattern[16] = {};
+    uint32_t dash_count = 0;
+    float dash_offset = 0.0f;
 
     std::wstring font_family = L"Segoe UI";
     float font_size = 13.0f;
@@ -199,6 +211,7 @@ struct SkimWinDrawCtx {
     void begin(ID2D1RenderTarget* target, float w, float h, SkimRect dirty_rect);
     void end();
     ID2D1SolidColorBrush* get_brush(float r, float g, float b, float a);
+    ID2D1StrokeStyle* get_stroke_style();
     IDWriteTextFormat* get_text_format();
     void release_resources();
 };

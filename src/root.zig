@@ -6,6 +6,7 @@ const events = @import("events.zig");
 const app_mod = @import("app.zig");
 const draw_mod = @import("draw.zig");
 const image_mod = @import("image.zig");
+const surface_mod = @import("surface.zig");
 const window_mod = @import("window.zig");
 const platform = @import("platform/platform.zig");
 
@@ -17,6 +18,8 @@ pub const Color = types.Color;
 pub const WindowFlags = types.WindowFlags;
 pub const CursorShape = types.CursorShape;
 pub const Align = types.Align;
+pub const LineCap = types.LineCap;
+pub const LineJoin = types.LineJoin;
 pub const Key = types.Key;
 pub const Modifiers = types.Modifiers;
 pub const ScreenInfo = types.ScreenInfo;
@@ -38,6 +41,7 @@ pub const Screen = app_mod.Screen;
 pub const Window = window_mod.Window;
 pub const DrawContext = draw_mod.DrawContext;
 pub const Image = image_mod.Image;
+pub const Surface = surface_mod.Surface;
 
 // Immediate-mode UI widgets
 pub const ui = @import("ui/ui.zig");

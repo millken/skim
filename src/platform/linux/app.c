@@ -7,6 +7,7 @@
 #include <gdk/gdk.h>
 #include <gdk/gdkx.h>
 #include <gtk/gtk.h>
+#include <stdlib.h>
 #include <string.h>
 
 static float s_dpi_scale = 1.0f;
@@ -67,8 +68,57 @@ void skim_os_app_quit(void) {
     }
 }
 
+static float skim_lin_query_ui_scale(void) {
+    if (!s_gtk_ready) return 1.0f;
+    GdkDisplay* display = gdk_display_get_default();
+    if (!display) return 1.0f;
+
+    int backing_scale = 1;
+    GdkMonitor* mon = gdk_display_get_primary_monitor(display);
+    if (!mon && gdk_display_get_n_monitors(display) > 0) {
+        mon = gdk_display_get_monitor(display, 0);
+    }
+    if (mon) {
+        int ms = gdk_monitor_get_scale_factor(mon);
+        if (ms > 0) backing_scale = ms;
+    }
+
+    float scale = 0.0f;
+    GdkScreen* screen = gdk_display_get_default_screen(display);
+    if (screen) {
+        double dpi = gdk_screen_get_resolution(screen);
+        if (dpi > 0.0) {
+            scale = (float)(dpi / 96.0);
+        }
+    }
+    if (scale <= 0.0f) {
+        GtkSettings* settings = gtk_settings_get_default();
+        if (settings) {
+            gint xft_dpi = -1;
+            g_object_get(settings, "gtk-xft-dpi", &xft_dpi, NULL);
+            if (xft_dpi > 0) {
+                scale = (float)(((double)xft_dpi / 1024.0) / (96.0 * (double)backing_scale));
+            }
+        }
+    }
+    if (scale <= 0.0f) {
+        const char* env = getenv("GDK_DPI_SCALE");
+        if (env && env[0] != '\0') {
+            double v = g_ascii_strtod(env, NULL);
+            if (v > 0.0) scale = (float)v;
+        }
+    }
+    if (scale < 1.0f) scale = 1.0f;
+    if (scale > 3.0f) scale = 3.0f;
+    return scale;
+}
+
 float skim_os_app_dpi_scale(void) {
     return s_dpi_scale > 0.0f ? s_dpi_scale : 1.0f;
+}
+
+float skim_os_app_ui_scale(void) {
+    return skim_lin_query_ui_scale();
 }
 
 const char* skim_os_app_preferred_language(void) {

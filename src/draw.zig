@@ -47,6 +47,32 @@ pub const DrawContext = opaque {
         platform.backend.drawFillRoundRect(self.h(), x, y, w, height, radius);
     }
 
+    pub fn shadowRoundRect(
+        self: *DrawContext,
+        rect: types.Rect,
+        radius: f32,
+        blur: f32,
+        offset_x: f32,
+        offset_y: f32,
+        color: types.Color,
+    ) void {
+        platform.backend.drawShadowRoundRect(
+            self.h(),
+            rect.x,
+            rect.y,
+            rect.w,
+            rect.h,
+            radius,
+            blur,
+            offset_x,
+            offset_y,
+            color.r,
+            color.g,
+            color.b,
+            color.a,
+        );
+    }
+
     // ---- Stroke ----
     pub fn strokeColor(self: *DrawContext, color: types.Color) void {
         platform.backend.drawStrokeColor(self.h(), color.r, color.g, color.b, color.a);
@@ -54,6 +80,23 @@ pub const DrawContext = opaque {
 
     pub fn lineWidth(self: *DrawContext, width: f32) void {
         platform.backend.drawLineWidth(self.h(), width);
+    }
+
+    pub fn lineCap(self: *DrawContext, cap: types.LineCap) void {
+        platform.backend.drawLineCap(self.h(), @backingInt(cap));
+    }
+
+    pub fn lineJoin(self: *DrawContext, join: types.LineJoin) void {
+        platform.backend.drawLineJoin(self.h(), @backingInt(join));
+    }
+
+    pub fn lineDash(self: *DrawContext, dashes: []const f32, offset: f32) void {
+        if (dashes.len == 0) {
+            platform.backend.drawLineDash(self.h(), null, 0, 0);
+            return;
+        }
+        const n = @min(dashes.len, 16);
+        platform.backend.drawLineDash(self.h(), dashes.ptr, @intCast(n), offset);
     }
 
     pub fn strokeLine(self: *DrawContext, x0: f32, y0: f32, x1: f32, y1: f32) void {

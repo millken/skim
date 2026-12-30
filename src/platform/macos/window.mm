@@ -256,6 +256,7 @@ static BOOL skim_get_allow_key_window(NSWindow* win) {
     BOOL editing;
     BOOL savedAllowKeyWindow;
     BOOL savedIgnoresMouseEvents;
+    CGFloat lastScale;
 }
 
 - (void)finishTextEditCommit:(BOOL)commit;
@@ -282,6 +283,7 @@ static BOOL skim_get_allow_key_window(NSWindow* win) {
         self->editing = NO;
         self->savedAllowKeyWindow = YES;
         self->savedIgnoresMouseEvents = NO;
+        self->lastScale = 1.0;
         self.wantsLayer = NO;
         self.clipsToBounds = YES;
     }
@@ -653,6 +655,21 @@ static BOOL skim_get_allow_key_window(NSWindow* win) {
     }
 }
 
+- (void)windowDidChangeBackingProperties:(NSNotification*)notification {
+    NSWindow* win = (NSWindow*)[notification object];
+    SkimView* v = self->view;
+    if (!v || !win) return;
+    CGFloat newScale = win.backingScaleFactor;
+    if (newScale > 0.0 && newScale != v->lastScale) {
+        v->lastScale = newScale;
+        [win invalidateCursorRectsForView:v];
+        [v setNeedsDisplay:YES];
+        if (v->cbs.on_dpi_change) {
+            v->cbs.on_dpi_change(v->cbs.ctx, (float)newScale);
+        }
+    }
+}
+
 @end
 
 /* ============================================================================
@@ -782,6 +799,7 @@ SkimWindow skim_os_window_create(
         NSRect contentBounds = [window contentRectForFrameRect:window.frame];
         SkimView* view = [[SkimView alloc] initWithFrame:NSMakeRect(0, 0, contentBounds.size.width, contentBounds.size.height)];
         view->flags = flags;
+        view->lastScale = window.backingScaleFactor > 0.0 ? window.backingScaleFactor : 1.0;
         if (cbs) {
             view->cbs = *cbs;
         }

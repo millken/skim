@@ -12,6 +12,7 @@ const std = @import("std");
 const types = @import("../types.zig");
 const events = @import("../events.zig");
 const DrawContext = @import("../draw.zig").DrawContext;
+const Window = @import("../window.zig").Window;
 
 const Rect = types.Rect;
 const Size = types.Size;
@@ -61,11 +62,20 @@ pub const ResizeResult = struct {
 pub const FrameResult = struct {
     cursor: CursorShape,
     hit_regions: []const Rect,
+    needs_redraw: bool,
+};
+
+pub const SyncOptions = struct {
+    apply_hit_regions: bool = true,
+    fallback_cursor: ?CursorShape = null,
 };
 
 pub const Context = struct {
     hot_id: u32 = 0,
     active_id: u32 = 0,
+    prev_hot_id: u32 = 0,
+    prev_active_id: u32 = 0,
+    needs_redraw: bool = false,
     mouse_x: f32 = -1,
     mouse_y: f32 = -1,
     mouse_lx: f32 = 0,
@@ -142,9 +152,21 @@ pub const Context = struct {
         self.hit_len = 0;
         self.hot_id = 0;
         self.desired_cursor = .arrow;
+        self.needs_redraw = false;
+    }
+
+    pub fn requestRedraw(self: *Context) void {
+        self.needs_redraw = true;
     }
 
     pub fn endFrame(self: *Context) FrameResult {
+        const next_active = if (self.mouse_down) self.active_id else 0;
+        if (self.hot_id != self.prev_hot_id or next_active != self.prev_active_id) {
+            self.needs_redraw = true;
+        }
+        self.prev_hot_id = self.hot_id;
+        self.prev_active_id = next_active;
+
         self.mouse_pressed = false;
         self.mouse_released = false;
         if (!self.mouse_down) {
@@ -154,7 +176,26 @@ pub const Context = struct {
         return .{
             .cursor = self.desired_cursor,
             .hit_regions = self.hitRegions(),
+            .needs_redraw = self.needs_redraw,
         };
+    }
+
+    /// Finish the UI pass and push hit regions, cursor shape, and a single
+    /// follow-up redraw (only when hover/active/widget state changed).
+    pub fn endFrameAndSync(self: *Context, win: *Window, opts: SyncOptions) FrameResult {
+        const res = self.endFrame();
+        if (opts.apply_hit_regions) {
+            win.setHitRegions(res.hit_regions);
+        }
+        const cursor = if (res.cursor != .arrow)
+            res.cursor
+        else
+            (opts.fallback_cursor orelse .arrow);
+        win.setCursor(cursor);
+        if (res.needs_redraw) {
+            win.redraw();
+        }
+        return res;
     }
 
     pub fn hitRegions(self: *const Context) []const Rect {
@@ -201,6 +242,79 @@ pub const Context = struct {
 
     // ---- Widgets ----
 
+    pub const Interaction = struct {
+        hot: bool,
+        active: bool,
+        clicked: bool,
+    };
+
+    pub const IconButtonStyle = struct {
+        selected: bool = false,
+        disabled: bool = false,
+        accent: ?Color = null,
+        icon_color: ?Color = null,
+        hover_bg: ?Color = null,
+        selected_bg: ?Color = null,
+        corner_radius: ?f32 = null,
+    };
+
+    /// Pure interaction primitive for custom-drawn buttons / toolbar items.
+    /// Registers `rect` in `hitRegions`, sets `.pointer` cursor on hover/active,
+    /// and returns `clicked = true` on left-button release while still hovering.
+    pub fn buttonArea(self: *Context, key: []const u8, rect: Rect) Interaction {
+        return self.buttonBehavior(self.id(key), rect);
+    }
+
+    /// Flat icon-only button suitable for floating screenshot/overlay toolbars.
+    /// Draws a rounded pill highlight only when hovered, pressed, or selected,
+    /// then invokes `draw_icon(g, inner_rect, resolved_icon_color)`.
+    pub fn iconButton(
+        self: *Context,
+        g: *DrawContext,
+        key: []const u8,
+        rect: Rect,
+        style: IconButtonStyle,
+        comptime draw_icon: fn (*DrawContext, Rect, Color) void,
+    ) bool {
+        const pad = @round(@min(rect.w, rect.h) * 0.17);
+        const inner = rect.inset(pad, pad);
+
+        if (style.disabled) {
+            self.addHitRegion(rect);
+            const base = style.icon_color orelse self.theme.text_muted;
+            draw_icon(g, inner, Color.rgba(base.r, base.g, base.b, base.a * 0.35));
+            return false;
+        }
+
+        const interaction = self.buttonArea(key, rect);
+        const radius = @min(style.corner_radius orelse self.theme.corner_radius, @min(rect.w, rect.h) * 0.5);
+        const accent = style.accent orelse self.theme.accent;
+
+        if (interaction.active) {
+            const bg = style.hover_bg orelse self.theme.bg_active;
+            g.fillColor(bg);
+            g.fillRoundRect(rect.x, rect.y, rect.w, rect.h, radius);
+        } else if (style.selected) {
+            const bg = style.selected_bg orelse Color.rgba(accent.r, accent.g, accent.b, 0.16);
+            g.fillColor(bg);
+            g.fillRoundRect(rect.x, rect.y, rect.w, rect.h, radius);
+        } else if (interaction.hot) {
+            const bg = style.hover_bg orelse self.theme.bg_hot;
+            g.fillColor(bg);
+            g.fillRoundRect(rect.x, rect.y, rect.w, rect.h, radius);
+        }
+
+        const ic = if (style.selected)
+            accent
+        else if (style.icon_color) |c|
+            c
+        else
+            self.theme.text;
+
+        draw_icon(g, inner, ic);
+        return interaction.clicked;
+    }
+
     pub fn button(
         self: *Context,
         g: *DrawContext,
@@ -208,8 +322,7 @@ pub const Context = struct {
         rect: Rect,
         label: [:0]const u8,
     ) bool {
-        const widget_id = self.id(key);
-        const state = self.buttonBehavior(widget_id, rect);
+        const state = self.buttonArea(key, rect);
 
         const bg = if (state.active)
             self.theme.bg_active
@@ -249,6 +362,7 @@ pub const Context = struct {
         if (interaction.clicked) {
             state.* = !state.*;
             changed = true;
+            self.needs_redraw = true;
         }
 
         const on = state.*;
@@ -312,6 +426,7 @@ pub const Context = struct {
                 if (next != value.*) {
                     value.* = next;
                     changed = true;
+                    self.needs_redraw = true;
                 }
             }
             if (self.mouse_released) {
@@ -491,6 +606,7 @@ pub const Context = struct {
             if (!rectsEqual(next, sel.*)) {
                 sel.* = next;
                 result.changed = true;
+                self.needs_redraw = true;
             }
 
             if (self.mouse_released) {
@@ -552,13 +668,7 @@ pub const Context = struct {
 
     // ---- Internal helpers ----
 
-    const ButtonState = struct {
-        hot: bool,
-        active: bool,
-        clicked: bool,
-    };
-
-    fn buttonBehavior(self: *Context, widget_id: u32, rect: Rect) ButtonState {
+    fn buttonBehavior(self: *Context, widget_id: u32, rect: Rect) Interaction {
         self.addHitRegion(rect);
         const hovered = rect.contains(self.mouse_x, self.mouse_y);
 
@@ -572,7 +682,10 @@ pub const Context = struct {
         var clicked = false;
         const was_active = self.active_id == widget_id;
         if (was_active and self.mouse_released) {
-            if (hovered) clicked = true;
+            if (hovered) {
+                clicked = true;
+                self.needs_redraw = true;
+            }
             self.active_id = 0;
         }
 
@@ -712,7 +825,6 @@ test "Context addHitRegion bounds safety" {
 
 test "Context widgets zero-alloc state machines (button, toggle, slider, resizeHandles)" {
     if (!platform.is_headless) return;
-    const Window = @import("../window.zig").Window;
     const headless = platform.backend;
 
     headless.reset();
@@ -728,7 +840,7 @@ test "Context widgets zero-alloc state machines (button, toggle, slider, resizeH
         sel: Rect = .{ .x = 100, .y = 100, .w = 200, .h = 150 },
         bounds: Rect = .{ .x = 0, .y = 0, .w = 800, .h = 600 },
         last_resize: ResizeResult = .{},
-        last_frame: FrameResult = .{ .cursor = .arrow, .hit_regions = &.{} },
+        last_frame: FrameResult = .{ .cursor = .arrow, .hit_regions = &.{}, .needs_redraw = false },
 
         pub fn onDraw(self: *@This(), _: *Window, g: *DrawContext) void {
             self.ui.beginFrame();
@@ -821,4 +933,157 @@ test "Context widgets zero-alloc state machines (button, toggle, slider, resizeH
     for (h.last_frame.hit_regions) |r| {
         try std.testing.expect(!r.contains(150, 140));
     }
+}
+
+test "Context buttonArea and iconButton behavior (normal, cancel, disabled, selected)" {
+    if (!platform.is_headless) return;
+    const headless = platform.backend;
+
+    headless.reset();
+    defer headless.reset();
+
+    const IconDraw = struct {
+        var draws: u32 = 0;
+        var last_color: Color = .{};
+        fn draw(g: *DrawContext, r: Rect, col: Color) void {
+            draws += 1;
+            last_color = col;
+            g.strokeColor(col);
+            g.strokeRect(r.x, r.y, r.w, r.h);
+        }
+    };
+    IconDraw.draws = 0;
+
+    const Harness = struct {
+        ui: Context = Context.init(),
+        area_clicks: u32 = 0,
+        icon_clicks: u32 = 0,
+        disabled_clicks: u32 = 0,
+        selected: bool = false,
+        last_frame: FrameResult = .{ .cursor = .arrow, .hit_regions = &.{}, .needs_redraw = false },
+
+        pub fn onDraw(self: *@This(), _: *Window, g: *DrawContext) void {
+            self.ui.beginFrame();
+            if (self.ui.buttonArea("area", .{ .x = 10, .y = 10, .w = 40, .h = 40 }).clicked) {
+                self.area_clicks += 1;
+            }
+            if (self.ui.iconButton(g, "ic", .{ .x = 60, .y = 10, .w = 32, .h = 32 }, .{
+                .selected = self.selected,
+                .accent = Color.hex(0x07C160),
+            }, IconDraw.draw)) {
+                self.icon_clicks += 1;
+                self.selected = !self.selected;
+            }
+            if (self.ui.iconButton(g, "dis", .{ .x = 100, .y = 10, .w = 32, .h = 32 }, .{
+                .disabled = true,
+            }, IconDraw.draw)) {
+                self.disabled_clicks += 1;
+            }
+            self.last_frame = self.ui.endFrame();
+        }
+    };
+
+    var h: Harness = .{};
+    const win = try Window.create(std.testing.allocator, .{
+        .title = "icon-btn-test",
+        .frame = .{ .x = 0, .y = 0, .w = 300, .h = 120 },
+    }, &h);
+    defer win.destroy();
+
+    headless.pumpDraw(win.os_win);
+    try std.testing.expectEqual(@as(usize, 3), h.last_frame.hit_regions.len);
+    try std.testing.expectEqual(@as(u32, 2), IconDraw.draws);
+
+    // Click icon button -> fires and toggles selected
+    h.ui.feedMouseDown(&.{ .button = .left, .x = 76, .y = 26 });
+    headless.pumpDraw(win.os_win);
+    try std.testing.expectEqual(CursorShape.pointer, h.last_frame.cursor);
+    h.ui.feedMouseUp(&.{ .button = .left, .x = 76, .y = 26 });
+    headless.pumpDraw(win.os_win);
+    try std.testing.expectEqual(@as(u32, 1), h.icon_clicks);
+    try std.testing.expect(h.selected);
+
+    // Selected state renders accent color
+    h.ui.feedMouseMove(&.{ .button = .none, .x = 250, .y = 100 });
+    headless.pumpDraw(win.os_win);
+    // Disabled button runs last, so verify via separate check on buttonArea cancel-outside
+    h.ui.feedMouseDown(&.{ .button = .left, .x = 116, .y = 26 });
+    headless.pumpDraw(win.os_win);
+    h.ui.feedMouseUp(&.{ .button = .left, .x = 116, .y = 26 });
+    headless.pumpDraw(win.os_win);
+    try std.testing.expectEqual(@as(u32, 0), h.disabled_clicks);
+
+    // buttonArea click inside fires; release outside cancels
+    h.ui.feedMouseDown(&.{ .button = .left, .x = 20, .y = 20 });
+    headless.pumpDraw(win.os_win);
+    h.ui.feedMouseUp(&.{ .button = .left, .x = 25, .y = 25 });
+    headless.pumpDraw(win.os_win);
+    try std.testing.expectEqual(@as(u32, 1), h.area_clicks);
+
+    h.ui.feedMouseDown(&.{ .button = .left, .x = 20, .y = 20 });
+    headless.pumpDraw(win.os_win);
+    h.ui.feedMouseUp(&.{ .button = .left, .x = 200, .y = 90 });
+    headless.pumpDraw(win.os_win);
+    try std.testing.expectEqual(@as(u32, 1), h.area_clicks);
+}
+
+test "Context endFrameAndSync schedules single follow-up redraw without spinning" {
+    if (!platform.is_headless) return;
+    const headless = platform.backend;
+
+    headless.reset();
+    defer headless.reset();
+
+    const Harness = struct {
+        ui: Context = Context.init(),
+        clicks: u32 = 0,
+        last_res: FrameResult = .{ .cursor = .arrow, .hit_regions = &.{}, .needs_redraw = false },
+
+        pub fn onDraw(self: *@This(), win: *Window, g: *DrawContext) void {
+            self.ui.beginFrame();
+            if (self.ui.button(g, "ok", .{ .x = 20, .y = 20, .w = 80, .h = 30 }, "OK")) {
+                self.clicks += 1;
+            }
+            self.last_res = self.ui.endFrameAndSync(win, .{});
+        }
+    };
+
+    var h: Harness = .{};
+    const win = try Window.create(std.testing.allocator, .{
+        .title = "sync-test",
+        .frame = .{ .x = 0, .y = 0, .w = 300, .h = 120 },
+    }, &h);
+    defer win.destroy();
+
+    // Baseline idle frame: no hover change, no redraw scheduled
+    headless.pumpDraw(win.os_win);
+    try std.testing.expect(!h.last_res.needs_redraw);
+    try std.testing.expect(headless.pendingRedrawRect(win.os_win) == null);
+
+    // Move onto button: hover changed -> requests exactly 1 follow-up redraw
+    h.ui.feedMouseMove(&.{ .button = .none, .x = 40, .y = 35 });
+    headless.pumpDraw(win.os_win);
+    try std.testing.expect(h.last_res.needs_redraw);
+    try std.testing.expect(headless.pendingRedrawRect(win.os_win) != null);
+
+    // Follow-up frame settles immediately (0% idle CPU guarantee)
+    headless.pumpDraw(win.os_win);
+    try std.testing.expect(!h.last_res.needs_redraw);
+    try std.testing.expect(headless.pendingRedrawRect(win.os_win) == null);
+
+    // Press & release click -> fires click AND schedules 1 follow-up redraw
+    h.ui.feedMouseDown(&.{ .button = .left, .x = 40, .y = 35 });
+    headless.pumpDraw(win.os_win);
+    try std.testing.expect(h.last_res.needs_redraw);
+
+    h.ui.feedMouseUp(&.{ .button = .left, .x = 40, .y = 35 });
+    headless.pumpDraw(win.os_win);
+    try std.testing.expectEqual(@as(u32, 1), h.clicks);
+    try std.testing.expect(h.last_res.needs_redraw);
+    try std.testing.expect(headless.pendingRedrawRect(win.os_win) != null);
+
+    // Settled frame after click does NOT spin
+    headless.pumpDraw(win.os_win);
+    try std.testing.expect(!h.last_res.needs_redraw);
+    try std.testing.expect(headless.pendingRedrawRect(win.os_win) == null);
 }

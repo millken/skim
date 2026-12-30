@@ -29,6 +29,11 @@ typedef struct {
     double fill_r, fill_g, fill_b, fill_a;
     double stroke_r, stroke_g, stroke_b, stroke_a;
     double line_width;
+    uint8_t line_cap;
+    uint8_t line_join;
+    double dash_pattern[16];
+    uint32_t dash_count;
+    double dash_offset;
 
     /* Text state, reset at the start of every draw pass. */
     char font_family[128];

@@ -36,21 +36,30 @@ pub fn build(b: *std.Build) void {
     });
     b.installArtifact(skim_lib);
 
-    // Examples
-    const example_names = [_][]const u8{ "overlay_demo", "widget_demo" };
-    for (example_names) |name| {
+    // Examples + convenience `zig build run-<name>` steps
+    const example_specs = [_]struct { name: []const u8, step: []const u8, desc: []const u8 }{
+        .{ .name = "overlay_demo", .step = "run-overlay", .desc = "Run recording overlay demo" },
+        .{ .name = "widget_demo", .step = "run-widget", .desc = "Run widget & IME demo" },
+    };
+    for (example_specs) |spec| {
         const ex_mod = b.createModule(.{
-            .root_source_file = b.path(b.fmt("examples/{s}.zig", .{name})),
+            .root_source_file = b.path(b.fmt("examples/{s}.zig", .{spec.name})),
             .target = target,
             .optimize = optimize,
             .link_libc = !headless,
         });
         ex_mod.addImport("skim", skim_public);
         const ex_exe = b.addExecutable(.{
-            .name = name,
+            .name = spec.name,
             .root_module = ex_mod,
         });
         b.installArtifact(ex_exe);
+
+        const run_cmd = b.addRunArtifact(ex_exe);
+        run_cmd.step.dependOn(b.getInstallStep());
+        run_cmd.addPassthruArgs();
+        const run_step = b.step(spec.step, spec.desc);
+        run_step.dependOn(&run_cmd.step);
     }
 
     // Headless unit tests always force headless=true regardless of -Dheadless.

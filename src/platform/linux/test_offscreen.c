@@ -16,13 +16,20 @@ typedef struct {
     int32_t height;
 } SkimOffscreen;
 
-void* skim_lin_test_offscreen_create(int32_t width, int32_t height) {
+void* skim_lin_test_offscreen_create_scaled(int32_t width, int32_t height, double scale) {
     if (width <= 0 || height <= 0) return NULL;
-    cairo_surface_t* surface = cairo_image_surface_create(CAIRO_FORMAT_ARGB32, width, height);
+    double s = scale > 0.0 ? scale : 1.0;
+    int32_t phys_w = (int32_t)(width * s + 0.5);
+    int32_t phys_h = (int32_t)(height * s + 0.5);
+    if (phys_w <= 0 || phys_h <= 0) return NULL;
+
+    cairo_surface_t* surface = cairo_image_surface_create(CAIRO_FORMAT_ARGB32, phys_w, phys_h);
     if (!surface || cairo_surface_status(surface) != CAIRO_STATUS_SUCCESS) {
         if (surface) cairo_surface_destroy(surface);
         return NULL;
     }
+    cairo_surface_set_device_scale(surface, s, s);
+
     cairo_t* cr = cairo_create(surface);
     if (!cr || cairo_status(cr) != CAIRO_STATUS_SUCCESS) {
         if (cr) cairo_destroy(cr);
@@ -38,11 +45,15 @@ void* skim_lin_test_offscreen_create(int32_t width, int32_t height) {
     }
     os->surface = surface;
     os->cr = cr;
-    os->width = width;
-    os->height = height;
+    os->width = phys_w;
+    os->height = phys_h;
     SkimRect dirty = {0.0f, 0.0f, (float)width, (float)height};
     skim_lin_dc_init(&os->dc, cr, (double)width, (double)height, dirty);
     return os;
+}
+
+void* skim_lin_test_offscreen_create(int32_t width, int32_t height) {
+    return skim_lin_test_offscreen_create_scaled(width, height, 1.0);
 }
 
 SkimDrawCtx skim_lin_test_offscreen_dc(void* handle) {

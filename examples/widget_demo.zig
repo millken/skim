@@ -134,8 +134,7 @@ const DemoState = struct {
             g.strokeRect(dst.x, dst.y, dst.w, dst.h);
         }
 
-        const res = self.ui.endFrame();
-        win.setCursor(res.cursor);
+        _ = self.ui.endFrameAndSync(win, .{ .apply_hit_regions = false });
     }
 
     pub fn onMouseDown(self: *DemoState, win: *skim.Window, ev: skim.EvMouse) void {

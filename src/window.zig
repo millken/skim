@@ -246,6 +246,11 @@ pub const Window = struct {
                 const u = unwrap(ctx);
                 return u.h.hitTest(u.win, x, y);
             }
+
+            fn onDpiChange(ctx: ?*anyopaque, scale: f32) callconv(.c) void {
+                const u = unwrap(ctx);
+                u.h.onDpiChange(u.win, scale);
+            }
         };
 
         return .{
@@ -266,6 +271,7 @@ pub const Window = struct {
             .on_close = if (@hasDecl(Handler, "onClose")) T.onClose else null,
             .on_edit_commit = if (@hasDecl(Handler, "onEditCommit")) T.onEditCommit else null,
             .hit_test = if (@hasDecl(Handler, "hitTest")) T.hitTest else null,
+            .on_dpi_change = if (@hasDecl(Handler, "onDpiChange")) T.onDpiChange else null,
         };
     }
 };

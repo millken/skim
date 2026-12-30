@@ -47,6 +47,7 @@ struct SkimWinWindow {
     HWND edit_hwnd = nullptr;
     WNDPROC edit_orig_proc = nullptr;
     bool edit_closing = false;
+    SkimRect edit_rect = {0, 0, 0, 0};
 
     bool is_transparent() const { return (flags & SKIM_WIN_TRANSPARENT) != 0; }
     bool is_non_activating() const { return (flags & SKIM_WIN_NON_ACTIVATING) != 0; }
@@ -646,11 +647,28 @@ LRESULT CALLBACK window_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             if (w->rt) {
                 w->rt->SetDpi(96.0f * w->scale, 96.0f * w->scale);
             }
+            if (w->edit_hwnd) {
+                float s = w->scale > 0.0f ? w->scale : 1.0f;
+                int ex = static_cast<int>(std::lround(w->edit_rect.x * s));
+                int ey = static_cast<int>(std::lround(w->edit_rect.y * s));
+                int ew = std::max(16, static_cast<int>(std::lround(w->edit_rect.w * s)));
+                int eh = std::max(16, static_cast<int>(std::lround(w->edit_rect.h * s)));
+                if (w->is_transparent() || w->is_non_activating()) {
+                    POINT scr = {ex, ey};
+                    ClientToScreen(hwnd, &scr);
+                    SetWindowPos(w->edit_hwnd, nullptr, scr.x, scr.y, ew, eh, SWP_NOZORDER | SWP_NOACTIVATE);
+                } else {
+                    MoveWindow(w->edit_hwnd, ex, ey, ew, eh, TRUE);
+                }
+            }
             if (w->is_transparent()) {
                 w->release_dib();
                 w->queue_layered_paint({0, 0, 0, 0}, true);
             } else {
                 InvalidateRect(hwnd, nullptr, FALSE);
+            }
+            if (w->cbs.on_dpi_change) {
+                w->cbs.on_dpi_change(w->cbs.ctx, w->scale);
             }
             return 0;
         }
@@ -998,13 +1016,46 @@ void skim_os_window_set_title(SkimWindow win, const char* title) {
 void skim_os_window_set_frame(SkimWindow win, SkimRect frame) {
     auto* w = skim_win::as_win(win);
     if (!w || !w->hwnd) return;
-    float s = w->scale > 0.0f ? w->scale : 1.0f;
+    skim_win::MonitorMatchCtx mctx = {frame.x, frame.y, nullptr, w->scale > 0.0f ? w->scale : 1.0f};
+    EnumDisplayMonitors(
+        nullptr,
+        nullptr,
+        [](HMONITOR mon, HDC, LPRECT, LPARAM lp) -> BOOL {
+            auto* ctx = reinterpret_cast<skim_win::MonitorMatchCtx*>(lp);
+            MONITORINFO mi = {};
+            mi.cbSize = sizeof(mi);
+            if (!GetMonitorInfoW(mon, &mi)) return TRUE;
+            float ms = skim_win::monitor_dpi_scale(mon);
+            if (ms <= 0.0f) ms = 1.0f;
+            float left = static_cast<float>(mi.rcMonitor.left) / ms;
+            float top = static_cast<float>(mi.rcMonitor.top) / ms;
+            float right = static_cast<float>(mi.rcMonitor.right) / ms;
+            float bottom = static_cast<float>(mi.rcMonitor.bottom) / ms;
+            if (ctx->lx >= left && ctx->lx < right && ctx->ly >= top && ctx->ly < bottom) {
+                ctx->matched = mon;
+                ctx->scale = ms;
+                return FALSE;
+            }
+            return TRUE;
+        },
+        reinterpret_cast<LPARAM>(&mctx));
+    float s = mctx.scale > 0.0f ? mctx.scale : 1.0f;
+    if (s != w->scale) {
+        w->scale = s;
+        if (w->rt) {
+            w->rt->SetDpi(96.0f * w->scale, 96.0f * w->scale);
+        }
+        if (w->cbs.on_dpi_change) {
+            w->cbs.on_dpi_change(w->cbs.ctx, w->scale);
+        }
+    }
     int x = static_cast<int>(std::lround(frame.x * s));
     int y = static_cast<int>(std::lround(frame.y * s));
     int cw = static_cast<int>(std::lround(frame.w * s));
     int ch = static_cast<int>(std::lround(frame.h * s));
     SetWindowPos(w->hwnd, nullptr, x, y, cw, ch, SWP_NOZORDER | SWP_NOACTIVATE);
     if (w->is_transparent()) {
+        w->release_dib();
         w->queue_layered_paint({0, 0, 0, 0}, true);
     }
 }
@@ -1175,6 +1226,7 @@ void skim_os_window_begin_text_edit(SkimWindow win, SkimRect rect, const char* t
     if (!edit) return;
 
     w->edit_hwnd = edit;
+    w->edit_rect = rect;
     SetPropW(edit, skim_win::kEditProp, w);
     w->edit_orig_proc = reinterpret_cast<WNDPROC>(
         SetWindowLongPtrW(edit, GWLP_WNDPROC, reinterpret_cast<LONG_PTR>(skim_win::edit_subclass_proc)));

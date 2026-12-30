@@ -21,6 +21,12 @@ void SkimWinDrawCtx::begin(ID2D1RenderTarget* target, float w, float h, SkimRect
     stroke_r = stroke_g = stroke_b = 0.0f;
     stroke_a = 1.0f;
     line_width = 1.0f;
+    line_cap = SKIM_LINE_CAP_BUTT;
+    line_join = SKIM_LINE_JOIN_MITER;
+    std::memset(dash_pattern, 0, sizeof(dash_pattern));
+    dash_count = 0;
+    dash_offset = 0.0f;
+    stroke_style_dirty = true;
 
     font_family = L"Segoe UI";
     font_size = 13.0f;
@@ -51,10 +57,60 @@ void SkimWinDrawCtx::end() {
 
 void SkimWinDrawCtx::release_resources() {
     safe_release(solid_brush);
+    safe_release(stroke_style);
+    stroke_style_dirty = true;
     safe_release(text_format);
     format_family.clear();
     format_size = 0.0f;
     rt = nullptr;
+}
+
+ID2D1StrokeStyle* SkimWinDrawCtx::get_stroke_style() {
+    if (line_cap == SKIM_LINE_CAP_BUTT && line_join == SKIM_LINE_JOIN_MITER && dash_count == 0) {
+        return nullptr;
+    }
+    if (!stroke_style_dirty && stroke_style) {
+        return stroke_style;
+    }
+    safe_release(stroke_style);
+    ID2D1Factory* factory = d2d_factory();
+    if (!factory) return nullptr;
+
+    D2D1_CAP_STYLE cap = D2D1_CAP_STYLE_FLAT;
+    if (line_cap == SKIM_LINE_CAP_ROUND) cap = D2D1_CAP_STYLE_ROUND;
+    else if (line_cap == SKIM_LINE_CAP_SQUARE) cap = D2D1_CAP_STYLE_SQUARE;
+
+    D2D1_LINE_JOIN join = D2D1_LINE_JOIN_MITER;
+    if (line_join == SKIM_LINE_JOIN_ROUND) join = D2D1_LINE_JOIN_ROUND;
+    else if (line_join == SKIM_LINE_JOIN_BEVEL) join = D2D1_LINE_JOIN_BEVEL;
+
+    // Direct2D multiplies custom dash lengths and offset by strokeWidth.
+    float inv_w = 1.0f / std::max(0.001f, line_width);
+    float scaled_dashes[16] = {};
+    for (uint32_t i = 0; i < dash_count && i < 16; i++) {
+        scaled_dashes[i] = dash_pattern[i] * inv_w;
+    }
+
+    D2D1_STROKE_STYLE_PROPERTIES props = D2D1::StrokeStyleProperties(
+        cap,
+        cap,
+        cap,
+        join,
+        10.0f,
+        dash_count > 0 ? D2D1_DASH_STYLE_CUSTOM : D2D1_DASH_STYLE_SOLID,
+        dash_count > 0 ? (dash_offset * inv_w) : 0.0f
+    );
+    HRESULT hr = factory->CreateStrokeStyle(
+        props,
+        dash_count > 0 ? scaled_dashes : nullptr,
+        dash_count,
+        &stroke_style
+    );
+    if (FAILED(hr)) {
+        stroke_style = nullptr;
+    }
+    stroke_style_dirty = false;
+    return stroke_style;
 }
 
 ID2D1SolidColorBrush* SkimWinDrawCtx::get_brush(float r, float g, float b, float a) {
@@ -276,6 +332,109 @@ void skim_os_draw_fill_round_rect(SkimDrawCtx dc, float x, float y, float w, flo
     c->rt->FillRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(x, y, x + w, y + h), r, r), br);
 }
 
+static float win_rounded_rect_sdf(float px, float py, float half_w, float half_h, float radius) {
+    float qx = std::fabs(px) - (half_w - radius);
+    float qy = std::fabs(py) - (half_h - radius);
+    float ox = qx > 0.0f ? qx : 0.0f;
+    float oy = qy > 0.0f ? qy : 0.0f;
+    float outside = std::sqrt(ox * ox + oy * oy);
+    float inside = std::min(std::max(qx, qy), 0.0f);
+    return outside + inside - radius;
+}
+
+void skim_os_draw_shadow_round_rect(
+    SkimDrawCtx dc,
+    float x,
+    float y,
+    float w,
+    float h,
+    float radius,
+    float blur,
+    float offset_x,
+    float offset_y,
+    float r,
+    float g,
+    float b,
+    float a
+) {
+    auto* c = skim_win::valid_dc(dc);
+    if (!c || w <= 0.0f || h <= 0.0f || a <= 0.0f) return;
+
+    float rad = std::max(0.0f, std::min(radius, std::min(w, h) * 0.5f));
+    float bl = std::max(0.0f, std::min(blur, 64.0f));
+    float sx = x + offset_x;
+    float sy = y + offset_y;
+
+    if (bl <= 0.5f) {
+        ID2D1SolidColorBrush* br = c->get_brush(r, g, b, a);
+        if (!br) return;
+        c->rt->FillRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(sx, sy, sx + w, sy + h), rad, rad), br);
+        return;
+    }
+
+    float dpi_x = 96.0f;
+    float dpi_y = 96.0f;
+    c->rt->GetDpi(&dpi_x, &dpi_y);
+    float scale_x = std::max(1.0f, std::min(dpi_x / 96.0f, 4.0f));
+    float scale_y = std::max(1.0f, std::min(dpi_y / 96.0f, 4.0f));
+
+    float sigma = bl * 0.5f;
+    float pad = std::ceil(sigma * 3.0f);
+    float inv_sqrt2_sigma = 1.0f / (sigma * 1.41421356f);
+    float cutoff = sigma * 3.0f;
+
+    float logical_w = w + pad * 2.0f;
+    float logical_h = h + pad * 2.0f;
+    uint32_t bw = static_cast<uint32_t>(std::ceil(logical_w * scale_x));
+    uint32_t bh = static_cast<uint32_t>(std::ceil(logical_h * scale_y));
+    if (bw == 0 || bh == 0 || bw > 2048 || bh > 2048) return;
+
+    float rc = skim_win::clamp01(r);
+    float gc = skim_win::clamp01(g);
+    float bc = skim_win::clamp01(b);
+    float ac = skim_win::clamp01(a);
+
+    std::vector<uint8_t> pixels(static_cast<size_t>(bw) * bh * 4u, 0);
+    float half_w = w * 0.5f;
+    float half_h = h * 0.5f;
+    float cx = pad + half_w;
+    float cy = pad + half_h;
+
+    for (uint32_t py = 0; py < bh; py++) {
+        uint8_t* row = pixels.data() + static_cast<size_t>(py) * bw * 4u;
+        float dy = (static_cast<float>(py) + 0.5f) / scale_y - cy;
+        for (uint32_t px = 0; px < bw; px++) {
+            float dx = (static_cast<float>(px) + 0.5f) / scale_x - cx;
+            float d = win_rounded_rect_sdf(dx, dy, half_w, half_h, rad);
+            float cov = 0.0f;
+            if (d <= -cutoff) {
+                cov = 1.0f;
+            } else if (d < cutoff) {
+                cov = skim_win::clamp01(0.5f * std::erfc(d * inv_sqrt2_sigma));
+            }
+            if (cov <= 0.0f) continue;
+            float pa = cov * ac;
+            uint8_t* p = row + static_cast<size_t>(px) * 4u;
+            p[0] = static_cast<uint8_t>(bc * pa * 255.0f + 0.5f);
+            p[1] = static_cast<uint8_t>(gc * pa * 255.0f + 0.5f);
+            p[2] = static_cast<uint8_t>(rc * pa * 255.0f + 0.5f);
+            p[3] = static_cast<uint8_t>(pa * 255.0f + 0.5f);
+        }
+    }
+
+    D2D1_BITMAP_PROPERTIES props = D2D1::BitmapProperties(
+        D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED),
+        scale_x * 96.0f,
+        scale_y * 96.0f
+    );
+    ID2D1Bitmap* bmp = nullptr;
+    if (SUCCEEDED(c->rt->CreateBitmap(D2D1::SizeU(bw, bh), pixels.data(), bw * 4u, props, &bmp)) && bmp) {
+        D2D1_RECT_F dst = D2D1::RectF(sx - pad, sy - pad, sx - pad + static_cast<float>(bw) / scale_x, sy - pad + static_cast<float>(bh) / scale_y);
+        c->rt->DrawBitmap(bmp, dst, 1.0f, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR);
+        bmp->Release();
+    }
+}
+
 /* Stroke */
 
 void skim_os_draw_stroke_color(SkimDrawCtx dc, float r, float g, float b, float a) {
@@ -290,7 +449,49 @@ void skim_os_draw_stroke_color(SkimDrawCtx dc, float r, float g, float b, float 
 void skim_os_draw_line_width(SkimDrawCtx dc, float width) {
     auto* c = skim_win::valid_dc(dc);
     if (!c) return;
-    c->line_width = width > 0.0f ? width : 0.0f;
+    float nw = width > 0.0f ? width : 0.0f;
+    if (c->dash_count > 0 && nw != c->line_width) {
+        c->stroke_style_dirty = true;
+    }
+    c->line_width = nw;
+}
+
+void skim_os_draw_line_cap(SkimDrawCtx dc, uint8_t cap) {
+    auto* c = skim_win::valid_dc(dc);
+    if (!c) return;
+    if (c->line_cap != cap) {
+        c->line_cap = cap;
+        c->stroke_style_dirty = true;
+    }
+}
+
+void skim_os_draw_line_join(SkimDrawCtx dc, uint8_t join) {
+    auto* c = skim_win::valid_dc(dc);
+    if (!c) return;
+    if (c->line_join != join) {
+        c->line_join = join;
+        c->stroke_style_dirty = true;
+    }
+}
+
+void skim_os_draw_line_dash(SkimDrawCtx dc, const float* dashes, uint32_t count, float offset) {
+    auto* c = skim_win::valid_dc(dc);
+    if (!c) return;
+    if (!dashes || count == 0) {
+        if (c->dash_count != 0 || c->dash_offset != 0.0f) {
+            c->dash_count = 0;
+            c->dash_offset = 0.0f;
+            c->stroke_style_dirty = true;
+        }
+        return;
+    }
+    uint32_t n = std::min<uint32_t>(count, 16);
+    for (uint32_t i = 0; i < n; i++) {
+        c->dash_pattern[i] = dashes[i] > 0.0f ? dashes[i] : 0.0f;
+    }
+    c->dash_count = n;
+    c->dash_offset = offset;
+    c->stroke_style_dirty = true;
 }
 
 void skim_os_draw_stroke_line(SkimDrawCtx dc, float x0, float y0, float x1, float y1) {
@@ -298,7 +499,7 @@ void skim_os_draw_stroke_line(SkimDrawCtx dc, float x0, float y0, float x1, floa
     if (!c || c->line_width <= 0.0f) return;
     ID2D1SolidColorBrush* br = c->get_brush(c->stroke_r, c->stroke_g, c->stroke_b, c->stroke_a);
     if (!br) return;
-    c->rt->DrawLine(D2D1::Point2F(x0, y0), D2D1::Point2F(x1, y1), br, c->line_width);
+    c->rt->DrawLine(D2D1::Point2F(x0, y0), D2D1::Point2F(x1, y1), br, c->line_width, c->get_stroke_style());
 }
 
 void skim_os_draw_stroke_rect(SkimDrawCtx dc, float x, float y, float w, float h) {
@@ -306,7 +507,7 @@ void skim_os_draw_stroke_rect(SkimDrawCtx dc, float x, float y, float w, float h
     if (!c || c->line_width <= 0.0f || w <= 0.0f || h <= 0.0f) return;
     ID2D1SolidColorBrush* br = c->get_brush(c->stroke_r, c->stroke_g, c->stroke_b, c->stroke_a);
     if (!br) return;
-    c->rt->DrawRectangle(D2D1::RectF(x, y, x + w, y + h), br, c->line_width);
+    c->rt->DrawRectangle(D2D1::RectF(x, y, x + w, y + h), br, c->line_width, c->get_stroke_style());
 }
 
 void skim_os_draw_stroke_circle(SkimDrawCtx dc, float cx, float cy, float radius) {
@@ -318,7 +519,7 @@ void skim_os_draw_stroke_ellipse(SkimDrawCtx dc, float cx, float cy, float rx, f
     if (!c || c->line_width <= 0.0f || rx <= 0.0f || ry <= 0.0f) return;
     ID2D1SolidColorBrush* br = c->get_brush(c->stroke_r, c->stroke_g, c->stroke_b, c->stroke_a);
     if (!br) return;
-    c->rt->DrawEllipse(D2D1::Ellipse(D2D1::Point2F(cx, cy), rx, ry), br, c->line_width);
+    c->rt->DrawEllipse(D2D1::Ellipse(D2D1::Point2F(cx, cy), rx, ry), br, c->line_width, c->get_stroke_style());
 }
 
 void skim_os_draw_stroke_round_rect(SkimDrawCtx dc, float x, float y, float w, float h, float radius) {
@@ -327,7 +528,7 @@ void skim_os_draw_stroke_round_rect(SkimDrawCtx dc, float x, float y, float w, f
     ID2D1SolidColorBrush* br = c->get_brush(c->stroke_r, c->stroke_g, c->stroke_b, c->stroke_a);
     if (!br) return;
     float r = std::max(0.0f, std::min(radius, std::min(w, h) * 0.5f));
-    c->rt->DrawRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(x, y, x + w, y + h), r, r), br, c->line_width);
+    c->rt->DrawRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(x, y, x + w, y + h), r, r), br, c->line_width, c->get_stroke_style());
 }
 
 /* Path */
@@ -399,7 +600,7 @@ void skim_os_draw_path_stroke(SkimDrawCtx dc) {
     if (!geom) return;
     ID2D1SolidColorBrush* br = c->get_brush(c->stroke_r, c->stroke_g, c->stroke_b, c->stroke_a);
     if (br) {
-        c->rt->DrawGeometry(geom, br, c->line_width);
+        c->rt->DrawGeometry(geom, br, c->line_width, c->get_stroke_style());
     }
     geom->Release();
 }
@@ -416,7 +617,7 @@ void skim_os_draw_path_fill_stroke(SkimDrawCtx dc) {
     if (c->line_width > 0.0f) {
         ID2D1SolidColorBrush* stroke_br = c->get_brush(c->stroke_r, c->stroke_g, c->stroke_b, c->stroke_a);
         if (stroke_br) {
-            c->rt->DrawGeometry(geom, stroke_br, c->line_width);
+            c->rt->DrawGeometry(geom, stroke_br, c->line_width, c->get_stroke_style());
         }
     }
     geom->Release();
@@ -433,6 +634,11 @@ void skim_os_draw_save(SkimDrawCtx dc) {
     st.fill_r = c->fill_r; st.fill_g = c->fill_g; st.fill_b = c->fill_b; st.fill_a = c->fill_a;
     st.stroke_r = c->stroke_r; st.stroke_g = c->stroke_g; st.stroke_b = c->stroke_b; st.stroke_a = c->stroke_a;
     st.line_width = c->line_width;
+    st.line_cap = c->line_cap;
+    st.line_join = c->line_join;
+    std::memcpy(st.dash_pattern, c->dash_pattern, sizeof(st.dash_pattern));
+    st.dash_count = c->dash_count;
+    st.dash_offset = c->dash_offset;
     st.text_r = c->text_r; st.text_g = c->text_g; st.text_b = c->text_b; st.text_a = c->text_a;
     st.h_align = c->h_align;
     st.v_align = c->v_align;
@@ -455,6 +661,12 @@ void skim_os_draw_restore(SkimDrawCtx dc) {
     c->fill_r = st.fill_r; c->fill_g = st.fill_g; c->fill_b = st.fill_b; c->fill_a = st.fill_a;
     c->stroke_r = st.stroke_r; c->stroke_g = st.stroke_g; c->stroke_b = st.stroke_b; c->stroke_a = st.stroke_a;
     c->line_width = st.line_width;
+    c->line_cap = st.line_cap;
+    c->line_join = st.line_join;
+    std::memcpy(c->dash_pattern, st.dash_pattern, sizeof(c->dash_pattern));
+    c->dash_count = st.dash_count;
+    c->dash_offset = st.dash_offset;
+    c->stroke_style_dirty = true;
     c->text_r = st.text_r; c->text_g = st.text_g; c->text_b = st.text_b; c->text_a = st.text_a;
     c->h_align = st.h_align;
     c->v_align = st.v_align;
@@ -592,6 +804,14 @@ void skim_os_draw_text(SkimDrawCtx dc, const char* str, float x, float y) {
         }
     }
 
+    float dpi_x = 96.0f;
+    float dpi_y = 96.0f;
+    c->rt->GetDpi(&dpi_x, &dpi_y);
+    float sx = dpi_x > 0.0f ? dpi_x / 96.0f : 1.0f;
+    float sy = dpi_y > 0.0f ? dpi_y / 96.0f : 1.0f;
+    ox = std::floor(ox * sx + 0.5f) / sx;
+    oy = std::floor(oy * sy + 0.5f) / sy;
+
     ID2D1SolidColorBrush* br = c->get_brush(c->text_r, c->text_g, c->text_b, c->text_a);
     if (br) {
         c->rt->DrawTextLayout(D2D1::Point2F(ox, oy), layout, br, D2D1_DRAW_TEXT_OPTIONS_NONE);
@@ -626,6 +846,164 @@ SkimTextMetrics skim_os_draw_measure_text(SkimDrawCtx dc, const char* str) {
 
     layout->Release();
     return out;
+}
+
+/* ============================================================================
+ * Offscreen Surface (top-down DIBSection + D2D DCRenderTarget -> RGBA8)
+ * ========================================================================= */
+
+struct SkimWinSurface {
+    HDC mem_dc = nullptr;
+    HBITMAP dib = nullptr;
+    HGDIOBJ old_bmp = nullptr;
+    void* bits = nullptr;
+    ID2D1DCRenderTarget* rt = nullptr;
+    skim_win::SkimWinDrawCtx dc;
+    uint32_t logical_w = 0;
+    uint32_t logical_h = 0;
+    uint32_t phys_w = 0;
+    uint32_t phys_h = 0;
+    float scale = 1.0f;
+};
+
+static uint32_t skim_win_calc_phys(uint32_t logical, float scale) {
+    int32_t p = static_cast<int32_t>(std::lround(static_cast<double>(logical) * static_cast<double>(scale)));
+    return p > 0 ? static_cast<uint32_t>(p) : 1u;
+}
+
+SkimSurface skim_os_surface_create(uint32_t logical_w, uint32_t logical_h, float scale) {
+    if (logical_w == 0 || logical_h == 0) return nullptr;
+    ID2D1Factory* factory = skim_win::d2d_factory();
+    if (!factory) return nullptr;
+
+    float s = scale > 0.0f ? scale : 1.0f;
+    uint32_t phys_w = skim_win_calc_phys(logical_w, s);
+    uint32_t phys_h = skim_win_calc_phys(logical_h, s);
+
+    HDC screen_dc = GetDC(nullptr);
+    HDC mem_dc = CreateCompatibleDC(screen_dc);
+    ReleaseDC(nullptr, screen_dc);
+    if (!mem_dc) return nullptr;
+
+    BITMAPINFO bmi = {};
+    bmi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+    bmi.bmiHeader.biWidth = static_cast<LONG>(phys_w);
+    bmi.bmiHeader.biHeight = -static_cast<LONG>(phys_h); /* top-down */
+    bmi.bmiHeader.biPlanes = 1;
+    bmi.bmiHeader.biBitCount = 32;
+    bmi.bmiHeader.biCompression = BI_RGB;
+
+    void* bits = nullptr;
+    HBITMAP dib = CreateDIBSection(mem_dc, &bmi, DIB_RGB_COLORS, &bits, nullptr, 0);
+    if (!dib || !bits) {
+        if (dib) DeleteObject(dib);
+        DeleteDC(mem_dc);
+        return nullptr;
+    }
+    HGDIOBJ old_bmp = SelectObject(mem_dc, dib);
+
+    D2D1_RENDER_TARGET_PROPERTIES props = D2D1::RenderTargetProperties(
+        D2D1_RENDER_TARGET_TYPE_DEFAULT,
+        D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED),
+        96.0f * s,
+        96.0f * s,
+        D2D1_RENDER_TARGET_USAGE_NONE,
+        D2D1_FEATURE_LEVEL_DEFAULT);
+
+    ID2D1DCRenderTarget* rt = nullptr;
+    if (FAILED(factory->CreateDCRenderTarget(&props, &rt)) || !rt) {
+        SelectObject(mem_dc, old_bmp);
+        DeleteObject(dib);
+        DeleteDC(mem_dc);
+        return nullptr;
+    }
+
+    auto* impl = new (std::nothrow) SkimWinSurface();
+    if (!impl) {
+        rt->Release();
+        SelectObject(mem_dc, old_bmp);
+        DeleteObject(dib);
+        DeleteDC(mem_dc);
+        return nullptr;
+    }
+    impl->mem_dc = mem_dc;
+    impl->dib = dib;
+    impl->old_bmp = old_bmp;
+    impl->bits = bits;
+    impl->rt = rt;
+    impl->logical_w = logical_w;
+    impl->logical_h = logical_h;
+    impl->phys_w = phys_w;
+    impl->phys_h = phys_h;
+    impl->scale = s;
+    std::memset(bits, 0, static_cast<size_t>(phys_w) * static_cast<size_t>(phys_h) * 4u);
+    return impl;
+}
+
+SkimDrawCtx skim_os_surface_begin_draw(SkimSurface surface) {
+    auto* impl = static_cast<SkimWinSurface*>(surface);
+    if (!impl || !impl->rt || !impl->mem_dc) return nullptr;
+
+    RECT rc = {0, 0, static_cast<LONG>(impl->phys_w), static_cast<LONG>(impl->phys_h)};
+    if (FAILED(impl->rt->BindDC(impl->mem_dc, &rc))) return nullptr;
+
+    impl->rt->BeginDraw();
+    impl->rt->SetTransform(D2D1::Matrix3x2F::Identity());
+    SkimRect dirty = {0.0f, 0.0f, static_cast<float>(impl->logical_w), static_cast<float>(impl->logical_h)};
+    impl->dc.begin(impl->rt, static_cast<float>(impl->logical_w), static_cast<float>(impl->logical_h), dirty);
+    return &impl->dc;
+}
+
+void skim_os_surface_end_draw(SkimSurface surface) {
+    auto* impl = static_cast<SkimWinSurface*>(surface);
+    if (!impl || !impl->rt) return;
+    impl->dc.end();
+    impl->rt->EndDraw();
+    GdiFlush();
+}
+
+bool skim_os_surface_copy_rgba(SkimSurface surface, uint8_t* dst, uint32_t dst_stride) {
+    auto* impl = static_cast<SkimWinSurface*>(surface);
+    if (!impl || !impl->bits || !dst) return false;
+    uint32_t row_bytes = impl->phys_w * 4u;
+    if (dst_stride < row_bytes) return false;
+
+    GdiFlush();
+    const uint8_t* src = static_cast<const uint8_t*>(impl->bits);
+    for (uint32_t y = 0; y < impl->phys_h; ++y) {
+        const uint8_t* srow = src + static_cast<size_t>(y) * static_cast<size_t>(row_bytes);
+        uint8_t* drow = dst + static_cast<size_t>(y) * static_cast<size_t>(dst_stride);
+        for (uint32_t x = 0; x < impl->phys_w; ++x) {
+            const uint8_t* s = srow + static_cast<size_t>(x) * 4u;
+            uint8_t* d = drow + static_cast<size_t>(x) * 4u;
+            uint32_t b = s[0], g = s[1], r = s[2], a = s[3];
+            if (a == 0u) {
+                r = 0u; g = 0u; b = 0u;
+            } else if (a < 255u) {
+                r = std::min<uint32_t>(255u, (r * 255u + a / 2u) / a);
+                g = std::min<uint32_t>(255u, (g * 255u + a / 2u) / a);
+                b = std::min<uint32_t>(255u, (b * 255u + a / 2u) / a);
+            }
+            d[0] = static_cast<uint8_t>(r);
+            d[1] = static_cast<uint8_t>(g);
+            d[2] = static_cast<uint8_t>(b);
+            d[3] = static_cast<uint8_t>(a);
+        }
+    }
+    return true;
+}
+
+void skim_os_surface_destroy(SkimSurface surface) {
+    auto* impl = static_cast<SkimWinSurface*>(surface);
+    if (!impl) return;
+    impl->dc.release_resources();
+    skim_win::safe_release(impl->rt);
+    if (impl->mem_dc && impl->old_bmp) {
+        SelectObject(impl->mem_dc, impl->old_bmp);
+    }
+    if (impl->dib) DeleteObject(impl->dib);
+    if (impl->mem_dc) DeleteDC(impl->mem_dc);
+    delete impl;
 }
 
 } /* extern "C" */

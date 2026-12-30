@@ -9,6 +9,8 @@
 
 #include <algorithm>
 #include <assert.h>
+#include <cmath>
+#include <new>
 
 /* ============================================================================
  * SkimDrawContext lifecycle & graphics state stack
@@ -26,6 +28,11 @@ static SkimGState skim_gstate_default(void) {
     s.fillR = 0.0f;   s.fillG = 0.0f;   s.fillB = 0.0f;   s.fillA = 1.0f;
     s.strokeR = 0.0f; s.strokeG = 0.0f; s.strokeB = 0.0f; s.strokeA = 1.0f;
     s.lineWidth = 1.0f;
+    s.lineCap = SKIM_LINE_CAP_BUTT;
+    s.lineJoin = SKIM_LINE_JOIN_MITER;
+    memset(s.dashPattern, 0, sizeof(s.dashPattern));
+    s.dashCount = 0;
+    s.dashOffset = 0.0;
     s.font = CTFontCreateUIFontForLanguage(kCTFontUIFontSystem, 13.0, NULL);
     s.textR = 0.0f;   s.textG = 0.0f;   s.textB = 0.0f;   s.textA = 1.0f;
     s.hAlign = SKIM_ALIGN_LEFT;
@@ -65,6 +72,9 @@ void skim_draw_ctx_begin(SkimDrawContext* dc, CGContextRef cg, CGFloat width, CG
     CGContextSetRGBFillColor(cg, initial.fillR, initial.fillG, initial.fillB, initial.fillA);
     CGContextSetRGBStrokeColor(cg, initial.strokeR, initial.strokeG, initial.strokeB, initial.strokeA);
     CGContextSetLineWidth(cg, initial.lineWidth);
+    CGContextSetLineCap(cg, kCGLineCapButt);
+    CGContextSetLineJoin(cg, kCGLineJoinMiter);
+    CGContextSetLineDash(cg, 0.0, NULL, 0);
 }
 
 void skim_draw_ctx_end(SkimDrawContext* dc) {
@@ -217,6 +227,63 @@ void skim_os_draw_fill_round_rect(SkimDrawCtx dc, float x, float y, float w, flo
     CGPathRelease(path);
 }
 
+void skim_os_draw_shadow_round_rect(
+    SkimDrawCtx dc,
+    float x,
+    float y,
+    float w,
+    float h,
+    float radius,
+    float blur,
+    float offset_x,
+    float offset_y,
+    float r,
+    float g,
+    float b,
+    float a
+) {
+    SkimDrawContext* c = skim_draw_ctx_validate(dc);
+    if (!c || w <= 0.0f || h <= 0.0f || a <= 0.0f) return;
+
+    float bl = std::max(0.0f, std::min(blur, 64.0f));
+    if (bl <= 0.5f) {
+        CGPathRef path = skim_create_rounded_rect_path(x + offset_x, y + offset_y, w, h, radius);
+        if (!path) return;
+        CGContextSaveGState(c->cg);
+        CGContextSetRGBFillColor(c->cg, r, g, b, a);
+        CGContextBeginPath(c->cg);
+        CGContextAddPath(c->cg, path);
+        CGContextFillPath(c->cg);
+        CGContextRestoreGState(c->cg);
+        CGPathRelease(path);
+        return;
+    }
+
+    // Draw the caster far offscreen and offset the shadow back into place so only
+    // the native CoreGraphics Gaussian shadow renders behind the rounded rect.
+    // Negate offset_y because CGContextSetShadowWithColor uses unflipped Y.
+    float shift = w + bl * 4.0f + 1000.0f;
+    CGPathRef path = skim_create_rounded_rect_path(x + shift, y, w, h, radius);
+    if (!path) return;
+
+    CGColorSpaceRef cs = CGColorSpaceCreateDeviceRGB();
+    CGFloat comps[4] = { r, g, b, a };
+    CGColorRef shadowColor = cs ? CGColorCreate(cs, comps) : NULL;
+    if (cs) CGColorSpaceRelease(cs);
+
+    if (shadowColor) {
+        CGContextSaveGState(c->cg);
+        CGContextSetShadowWithColor(c->cg, CGSizeMake(offset_x - shift, -offset_y), bl, shadowColor);
+        CGContextSetRGBFillColor(c->cg, 1.0, 1.0, 1.0, 1.0);
+        CGContextBeginPath(c->cg);
+        CGContextAddPath(c->cg, path);
+        CGContextFillPath(c->cg);
+        CGContextRestoreGState(c->cg);
+        CGColorRelease(shadowColor);
+    }
+    CGPathRelease(path);
+}
+
 /* ---- Stroke ---- */
 
 void skim_os_draw_stroke_color(SkimDrawCtx dc, float r, float g, float b, float a) {
@@ -232,6 +299,45 @@ void skim_os_draw_line_width(SkimDrawCtx dc, float width) {
     if (!c) return;
     skim_cur_state(c).lineWidth = width;
     CGContextSetLineWidth(c->cg, width);
+}
+
+void skim_os_draw_line_cap(SkimDrawCtx dc, uint8_t cap) {
+    SkimDrawContext* c = skim_draw_ctx_validate(dc);
+    if (!c) return;
+    skim_cur_state(c).lineCap = cap;
+    CGLineCap cgCap = kCGLineCapButt;
+    if (cap == SKIM_LINE_CAP_ROUND) cgCap = kCGLineCapRound;
+    else if (cap == SKIM_LINE_CAP_SQUARE) cgCap = kCGLineCapSquare;
+    CGContextSetLineCap(c->cg, cgCap);
+}
+
+void skim_os_draw_line_join(SkimDrawCtx dc, uint8_t join) {
+    SkimDrawContext* c = skim_draw_ctx_validate(dc);
+    if (!c) return;
+    skim_cur_state(c).lineJoin = join;
+    CGLineJoin cgJoin = kCGLineJoinMiter;
+    if (join == SKIM_LINE_JOIN_ROUND) cgJoin = kCGLineJoinRound;
+    else if (join == SKIM_LINE_JOIN_BEVEL) cgJoin = kCGLineJoinBevel;
+    CGContextSetLineJoin(c->cg, cgJoin);
+}
+
+void skim_os_draw_line_dash(SkimDrawCtx dc, const float* dashes, uint32_t count, float offset) {
+    SkimDrawContext* c = skim_draw_ctx_validate(dc);
+    if (!c) return;
+    SkimGState& s = skim_cur_state(c);
+    if (!dashes || count == 0) {
+        s.dashCount = 0;
+        s.dashOffset = 0.0;
+        CGContextSetLineDash(c->cg, 0.0, NULL, 0);
+        return;
+    }
+    uint32_t n = std::min<uint32_t>(count, 16);
+    for (uint32_t i = 0; i < n; i++) {
+        s.dashPattern[i] = dashes[i] > 0.0f ? (CGFloat)dashes[i] : 0.0;
+    }
+    s.dashCount = n;
+    s.dashOffset = (CGFloat)offset;
+    CGContextSetLineDash(c->cg, s.dashOffset, s.dashPattern, (size_t)n);
 }
 
 void skim_os_draw_stroke_line(SkimDrawCtx dc, float x0, float y0, float x1, float y1) {
@@ -564,6 +670,132 @@ void skim_os_draw_image_rect(SkimDrawCtx dc, SkimImage img, SkimRect src, SkimRe
     CGContextRestoreGState(c->cg);
 
     CGImageRelease(sub);
+}
+
+/* ============================================================================
+ * Offscreen Surface (CGBitmapContext -> unpremultiplied RGBA8)
+ * ========================================================================= */
+
+struct SkimSurfaceImpl {
+    CGContextRef cg;
+    SkimDrawContext* dc;
+    uint32_t logicalW;
+    uint32_t logicalH;
+    uint32_t physW;
+    uint32_t physH;
+    float scale;
+};
+
+static uint32_t skim_macos_calc_phys(uint32_t logical, float scale) {
+    int32_t p = static_cast<int32_t>(std::lround(static_cast<double>(logical) * static_cast<double>(scale)));
+    return p > 0 ? static_cast<uint32_t>(p) : 1u;
+}
+
+SkimSurface skim_os_surface_create(uint32_t logical_w, uint32_t logical_h, float scale) {
+    if (logical_w == 0 || logical_h == 0) return NULL;
+    float s = scale > 0.0f ? scale : 1.0f;
+    uint32_t physW = skim_macos_calc_phys(logical_w, s);
+    uint32_t physH = skim_macos_calc_phys(logical_h, s);
+    size_t rowBytes = static_cast<size_t>(physW) * 4u;
+
+    CGColorSpaceRef cs = CGColorSpaceCreateDeviceRGB();
+    if (!cs) return NULL;
+
+    CGBitmapInfo bitmapInfo =
+        static_cast<CGBitmapInfo>(kCGImageAlphaPremultipliedLast) |
+        static_cast<CGBitmapInfo>(kCGBitmapByteOrder32Big);
+
+    CGContextRef cg = CGBitmapContextCreate(NULL, physW, physH, 8, rowBytes, cs, bitmapInfo);
+    CGColorSpaceRelease(cs);
+    if (!cg) return NULL;
+
+    SkimDrawContext* dc = [[SkimDrawContext alloc] init];
+    if (!dc) {
+        CGContextRelease(cg);
+        return NULL;
+    }
+
+    SkimSurfaceImpl* impl = new (std::nothrow) SkimSurfaceImpl();
+    if (!impl) {
+        CGContextRelease(cg);
+        return NULL;
+    }
+    impl->cg = cg;
+    impl->dc = dc;
+    impl->logicalW = logical_w;
+    impl->logicalH = logical_h;
+    impl->physW = physW;
+    impl->physH = physH;
+    impl->scale = s;
+    return impl;
+}
+
+SkimDrawCtx skim_os_surface_begin_draw(SkimSurface surface) {
+    SkimSurfaceImpl* impl = static_cast<SkimSurfaceImpl*>(surface);
+    if (!impl || !impl->cg || !impl->dc) return NULL;
+
+    CGContextSaveGState(impl->cg);
+    CGContextTranslateCTM(impl->cg, 0.0, static_cast<CGFloat>(impl->physH));
+    CGContextScaleCTM(impl->cg, static_cast<CGFloat>(impl->scale), -static_cast<CGFloat>(impl->scale));
+
+    NSRect dirty = NSMakeRect(0, 0, impl->logicalW, impl->logicalH);
+    skim_draw_ctx_begin(impl->dc, impl->cg, impl->logicalW, impl->logicalH, dirty);
+    return (__bridge SkimDrawCtx)impl->dc;
+}
+
+void skim_os_surface_end_draw(SkimSurface surface) {
+    SkimSurfaceImpl* impl = static_cast<SkimSurfaceImpl*>(surface);
+    if (!impl || !impl->cg || !impl->dc) return;
+    skim_draw_ctx_end(impl->dc);
+    CGContextRestoreGState(impl->cg);
+    CGContextFlush(impl->cg);
+}
+
+bool skim_os_surface_copy_rgba(SkimSurface surface, uint8_t* dst, uint32_t dst_stride) {
+    SkimSurfaceImpl* impl = static_cast<SkimSurfaceImpl*>(surface);
+    if (!impl || !impl->cg || !dst) return false;
+    uint32_t rowBytes = impl->physW * 4u;
+    if (dst_stride < rowBytes) return false;
+
+    const uint8_t* data = static_cast<const uint8_t*>(CGBitmapContextGetData(impl->cg));
+    size_t srcStride = CGBitmapContextGetBytesPerRow(impl->cg);
+    if (!data || srcStride < rowBytes) return false;
+
+    for (uint32_t y = 0; y < impl->physH; ++y) {
+        const uint8_t* srow = data + static_cast<size_t>(y) * srcStride;
+        uint8_t* drow = dst + static_cast<size_t>(y) * static_cast<size_t>(dst_stride);
+        for (uint32_t x = 0; x < impl->physW; ++x) {
+            const uint8_t* s = srow + static_cast<size_t>(x) * 4u;
+            uint8_t* d = drow + static_cast<size_t>(x) * 4u;
+            uint32_t r = s[0], g = s[1], b = s[2], a = s[3];
+            if (a == 0u) {
+                r = 0u; g = 0u; b = 0u;
+            } else if (a < 255u) {
+                r = std::min<uint32_t>(255u, (r * 255u + a / 2u) / a);
+                g = std::min<uint32_t>(255u, (g * 255u + a / 2u) / a);
+                b = std::min<uint32_t>(255u, (b * 255u + a / 2u) / a);
+            }
+            d[0] = static_cast<uint8_t>(r);
+            d[1] = static_cast<uint8_t>(g);
+            d[2] = static_cast<uint8_t>(b);
+            d[3] = static_cast<uint8_t>(a);
+        }
+    }
+    return true;
+}
+
+void skim_os_surface_destroy(SkimSurface surface) {
+    SkimSurfaceImpl* impl = static_cast<SkimSurfaceImpl*>(surface);
+    if (!impl) return;
+    if (impl->dc) {
+        skim_draw_ctx_end(impl->dc);
+        impl->dc = nil;
+    }
+    if (impl->cg) {
+        CGContextRelease(impl->cg);
+        impl->cg = NULL;
+    }
+    delete impl;
 }
 
 } /* extern "C" */

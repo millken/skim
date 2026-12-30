@@ -9,6 +9,7 @@ pub const OsWindow = ?*anyopaque;
 pub const OsDrawCtx = ?*anyopaque;
 pub const OsImage = ?*anyopaque;
 pub const OsTimer = ?*anyopaque;
+pub const OsSurface = ?*anyopaque;
 
 pub const TimerFn = ?*const fn (?*anyopaque) callconv(.c) void;
 pub const DispatchFn = ?*const fn (?*anyopaque) callconv(.c) void;
@@ -23,6 +24,7 @@ pub const MovedFn = ?*const fn (?*anyopaque, f32, f32) callconv(.c) void;
 pub const CloseFn = ?*const fn (?*anyopaque) callconv(.c) bool;
 pub const EditCommitFn = ?*const fn (?*anyopaque, ?[*:0]const u8) callconv(.c) void;
 pub const HitTestFn = ?*const fn (?*anyopaque, f32, f32) callconv(.c) bool;
+pub const DpiChangeFn = ?*const fn (?*anyopaque, f32) callconv(.c) void;
 
 pub const WindowCallbacks = extern struct {
     ctx: ?*anyopaque = null,
@@ -42,6 +44,7 @@ pub const WindowCallbacks = extern struct {
     on_close: CloseFn = null,
     on_edit_commit: EditCommitFn = null,
     hit_test: HitTestFn = null,
+    on_dpi_change: DpiChangeFn = null,
 };
 
 pub const max_windows = 16;
@@ -68,8 +71,12 @@ pub const DrawOpKind = enum {
     fill_circle,
     fill_ellipse,
     fill_round_rect,
+    shadow_round_rect,
     stroke_color,
     line_width,
+    line_cap,
+    line_join,
+    line_dash,
     stroke_line,
     stroke_rect,
     stroke_circle,
@@ -121,6 +128,15 @@ pub const DrawOp = struct {
     }
 };
 
+const DrawStateSnapshot = struct {
+    font_size: f32,
+    line_cap: types.LineCap,
+    line_join: types.LineJoin,
+    dash_len: u8,
+    dash_offset: f32,
+    dash_buf: [16]f32,
+};
+
 const MockWindow = struct {
     in_use: bool = false,
     flags: types.WindowFlags = .{},
@@ -139,6 +155,13 @@ const MockWindow = struct {
     in_draw: bool = false,
 
     font_size: f32 = 13.0,
+    line_cap: types.LineCap = .butt,
+    line_join: types.LineJoin = .miter,
+    dash_len: u8 = 0,
+    dash_offset: f32 = 0,
+    dash_buf: [16]f32 = @splat(0),
+    state_stack: [16]DrawStateSnapshot = undefined,
+    state_depth: usize = 0,
     ops: [max_draw_ops]DrawOp = undefined,
     ops_count: usize = 0,
 
@@ -171,6 +194,21 @@ const MockImage = struct {
     width: u32 = 0,
     height: u32 = 0,
     stride: u32 = 0,
+    rgba: ?[]u8 = null,
+};
+
+const MockSurface = struct {
+    in_use: bool = false,
+    logical_w: u32 = 0,
+    logical_h: u32 = 0,
+    phys_w: u32 = 0,
+    phys_h: u32 = 0,
+    scale: f32 = 1.0,
+    rgba: ?[]u8 = null,
+    dc_win: MockWindow = .{},
+    fill_color: types.Color = .{},
+    tx: f32 = 0,
+    ty: f32 = 0,
 };
 
 var g_app_init: bool = false;
@@ -178,6 +216,7 @@ var g_app_accessory: bool = false;
 var g_app_running: bool = false;
 var g_app_quit: bool = false;
 var g_app_dpi: f32 = 2.0;
+var g_ui_scale: f32 = 1.0;
 var g_now_ms: u64 = 0;
 var g_caps: types.PlatformCapabilities = .{
     .per_pixel_alpha_supported = true,
@@ -194,6 +233,8 @@ var g_screens_initialized: bool = false;
 var g_windows: [max_windows]MockWindow = @splat(.{});
 var g_timers: [max_timers]MockTimer = @splat(.{});
 var g_images: [max_images]MockImage = @splat(.{});
+pub const max_surfaces = 8;
+var g_surfaces: [max_surfaces]MockSurface = @splat(.{});
 var g_dispatch_queue: [max_dispatch]DispatchItem = @splat(.{});
 var g_dispatch_head: usize = 0;
 var g_dispatch_tail: usize = 0;
@@ -228,6 +269,19 @@ fn drawWin(dc: OsDrawCtx) ?*MockWindow {
     const w = winPtr(dc) orelse return null;
     if (!w.in_draw) return null;
     return w;
+}
+
+fn surfaceForDc(dc: OsDrawCtx) ?*MockSurface {
+    const w = drawWin(dc) orelse return null;
+    for (&g_surfaces) |*s| {
+        if (s.in_use and &s.dc_win == w) return s;
+    }
+    return null;
+}
+
+fn calcPhysDim(logical: u32, scale: f32) u32 {
+    const s = if (scale > 0) scale else 1.0;
+    return @max(@as(u32, 1), @as(u32, @intFromFloat(@round(@as(f32, @floatFromInt(logical)) * s))));
 }
 
 fn pushOp(w: *MockWindow, op: DrawOp) void {
@@ -270,6 +324,7 @@ pub fn reset() void {
     g_app_running = false;
     g_app_quit = false;
     g_app_dpi = 2.0;
+    g_ui_scale = 1.0;
     g_now_ms = 0;
     g_caps = .{
         .per_pixel_alpha_supported = true,
@@ -282,7 +337,14 @@ pub fn reset() void {
     ensureDefaultScreens();
     for (&g_windows) |*w| w.* = .{};
     for (&g_timers) |*t| t.* = .{};
-    for (&g_images) |*im| im.* = .{};
+    for (&g_images) |*im| {
+        if (im.rgba) |buf| std.heap.page_allocator.free(buf);
+        im.* = .{};
+    }
+    for (&g_surfaces) |*s| {
+        if (s.rgba) |buf| std.heap.page_allocator.free(buf);
+        s.* = .{};
+    }
     g_dispatch_head = 0;
     g_dispatch_tail = 0;
     g_dispatch_count = 0;
@@ -368,6 +430,12 @@ pub fn pumpDraw(win: OsWindow) void {
     w.pending_dirty_rect = null;
     w.current_dirty_rect = dirty;
     w.ops_count = 0;
+    w.font_size = 13.0;
+    w.line_cap = .butt;
+    w.line_join = .miter;
+    w.dash_len = 0;
+    w.dash_offset = 0;
+    w.state_depth = 0;
     w.in_draw = true;
     defer w.in_draw = false;
 
@@ -446,6 +514,16 @@ pub fn hasPosition(win: OsWindow) bool {
 pub fn setWindowDpiScale(win: OsWindow, scale: f32) void {
     const w = winPtr(win) orelse return;
     w.dpi_scale = scale;
+}
+
+pub fn simulateDpiChange(win: OsWindow, scale: f32) void {
+    const w = winPtr(win) orelse return;
+    const s = if (scale > 0) scale else 1.0;
+    if (w.dpi_scale == s) return;
+    w.dpi_scale = s;
+    w.pending_full_redraw = true;
+    w.pending_dirty_rect = null;
+    if (w.cbs.on_dpi_change) |cb| cb(w.cbs.ctx, s);
 }
 
 pub fn hitTestPoint(win: OsWindow, x: f32, y: f32) bool {
@@ -566,9 +644,17 @@ pub fn appQuit() void {
     g_app_quit = true;
 }
 
+pub fn setUiScale(scale: f32) void {
+    g_ui_scale = if (scale > 0) scale else 1.0;
+}
+
 pub fn appDpiScale() f32 {
     ensureDefaultScreens();
     return if (g_screen_count > 0) g_screens[0].scale else g_app_dpi;
+}
+
+pub fn appUiScale() f32 {
+    return g_ui_scale;
 }
 
 pub fn appPreferredLanguage() [:0]const u8 {
@@ -765,10 +851,18 @@ pub fn windowCapabilities(win: OsWindow) types.PlatformCapabilities {
 }
 
 pub fn imageFromRGBA(width: u32, height: u32, stride: u32, rgba: [*]const u8) OsImage {
-    _ = rgba;
+    const row_bytes: usize = @as(usize, width) * 4;
+    if (width == 0 or height == 0 or stride < row_bytes) return null;
     for (&g_images) |*im| {
         if (!im.in_use) {
-            im.* = .{ .in_use = true, .width = width, .height = height, .stride = stride };
+            const total: usize = row_bytes * @as(usize, height);
+            const copy = std.heap.page_allocator.alloc(u8, total) catch return null;
+            for (0..height) |y| {
+                const src_off = y * @as(usize, stride);
+                const dst_off = y * row_bytes;
+                @memcpy(copy[dst_off .. dst_off + row_bytes], rgba[src_off .. src_off + row_bytes]);
+            }
+            im.* = .{ .in_use = true, .width = width, .height = height, .stride = @intCast(row_bytes), .rgba = copy };
             return im;
         }
     }
@@ -778,7 +872,85 @@ pub fn imageFromRGBA(width: u32, height: u32, stride: u32, rgba: [*]const u8) Os
 pub fn imageDestroy(img: OsImage) void {
     const raw = img orelse return;
     const im: *MockImage = @ptrCast(@alignCast(raw));
+    if (im.rgba) |buf| std.heap.page_allocator.free(buf);
     im.* = .{};
+}
+
+pub fn surfaceCreate(logical_w: u32, logical_h: u32, scale: f32) OsSurface {
+    if (logical_w == 0 or logical_h == 0) return null;
+    const s = if (scale > 0) scale else 1.0;
+    const phys_w = calcPhysDim(logical_w, s);
+    const phys_h = calcPhysDim(logical_h, s);
+    const total: usize = @as(usize, phys_w) * @as(usize, phys_h) * 4;
+    for (&g_surfaces) |*surf| {
+        if (!surf.in_use) {
+            const buf = std.heap.page_allocator.alloc(u8, total) catch return null;
+            @memset(buf, 0);
+            surf.* = .{
+                .in_use = true,
+                .logical_w = logical_w,
+                .logical_h = logical_h,
+                .phys_w = phys_w,
+                .phys_h = phys_h,
+                .scale = s,
+                .rgba = buf,
+                .dc_win = .{
+                    .in_use = true,
+                    .frame = .{ .x = 0, .y = 0, .w = @floatFromInt(logical_w), .h = @floatFromInt(logical_h) },
+                    .dpi_scale = s,
+                },
+            };
+            return surf;
+        }
+    }
+    return null;
+}
+
+pub fn surfaceBeginDraw(surface: OsSurface) OsDrawCtx {
+    const raw = surface orelse return null;
+    const surf: *MockSurface = @ptrCast(@alignCast(raw));
+    if (!surf.in_use) return null;
+    surf.dc_win.in_draw = true;
+    surf.dc_win.ops_count = 0;
+    surf.dc_win.state_depth = 0;
+    surf.dc_win.current_dirty_rect = .{ .x = 0, .y = 0, .w = @floatFromInt(surf.logical_w), .h = @floatFromInt(surf.logical_h) };
+    surf.tx = 0;
+    surf.ty = 0;
+    return &surf.dc_win;
+}
+
+pub fn surfaceEndDraw(surface: OsSurface) void {
+    const raw = surface orelse return;
+    const surf: *MockSurface = @ptrCast(@alignCast(raw));
+    if (!surf.in_use) return;
+    surf.dc_win.in_draw = false;
+}
+
+pub fn surfaceCopyRGBA(surface: OsSurface, dst: [*]u8, dst_stride: u32) bool {
+    const raw = surface orelse return false;
+    const surf: *MockSurface = @ptrCast(@alignCast(raw));
+    const buf = surf.rgba orelse return false;
+    const row_bytes: usize = @as(usize, surf.phys_w) * 4;
+    if (dst_stride < row_bytes) return false;
+    for (0..surf.phys_h) |y| {
+        const src_off = y * row_bytes;
+        const dst_off = y * @as(usize, dst_stride);
+        @memcpy(dst[dst_off .. dst_off + row_bytes], buf[src_off .. src_off + row_bytes]);
+    }
+    return true;
+}
+
+pub fn surfaceDestroy(surface: OsSurface) void {
+    const raw = surface orelse return;
+    const surf: *MockSurface = @ptrCast(@alignCast(raw));
+    if (surf.rgba) |buf| std.heap.page_allocator.free(buf);
+    surf.* = .{};
+}
+
+pub fn surfaceRecordedOps(surface: OsSurface) []const DrawOp {
+    const raw = surface orelse return &.{};
+    const surf: *MockSurface = @ptrCast(@alignCast(raw));
+    return surf.dc_win.ops[0..surf.dc_win.ops_count];
 }
 
 // ============================================================================
@@ -807,11 +979,38 @@ pub fn drawClearRect(dc: OsDrawCtx, x: f32, y: f32, w: f32, h: f32) void {
 
 pub fn drawFillColor(dc: OsDrawCtx, r: f32, g: f32, b: f32, a: f32) void {
     const win = drawWin(dc) orelse return;
+    if (surfaceForDc(dc)) |s| s.fill_color = .{ .r = r, .g = g, .b = b, .a = a };
     pushOp(win, .{ .kind = .fill_color, .color = .{ .r = r, .g = g, .b = b, .a = a } });
 }
 
 pub fn drawFillRect(dc: OsDrawCtx, x: f32, y: f32, w: f32, h: f32) void {
     const win = drawWin(dc) orelse return;
+    if (surfaceForDc(dc)) |s| {
+        if (s.rgba) |buf| {
+            const x0_i: i32 = @intFromFloat(@floor((x + s.tx) * s.scale));
+            const y0_i: i32 = @intFromFloat(@floor((y + s.ty) * s.scale));
+            const x1_i: i32 = @intFromFloat(@ceil((x + w + s.tx) * s.scale));
+            const y1_i: i32 = @intFromFloat(@ceil((y + h + s.ty) * s.scale));
+            const cx0: usize = @intCast(@max(0, @min(@as(i32, @intCast(s.phys_w)), x0_i)));
+            const cy0: usize = @intCast(@max(0, @min(@as(i32, @intCast(s.phys_h)), y0_i)));
+            const cx1: usize = @intCast(@max(0, @min(@as(i32, @intCast(s.phys_w)), x1_i)));
+            const cy1: usize = @intCast(@max(0, @min(@as(i32, @intCast(s.phys_h)), y1_i)));
+            const src_a = std.math.clamp(s.fill_color.a, 0.0, 1.0);
+            const inv_a = 1.0 - src_a;
+            const sr = std.math.clamp(s.fill_color.r, 0.0, 1.0) * 255.0;
+            const sg = std.math.clamp(s.fill_color.g, 0.0, 1.0) * 255.0;
+            const sb = std.math.clamp(s.fill_color.b, 0.0, 1.0) * 255.0;
+            for (cy0..cy1) |py| {
+                for (cx0..cx1) |px| {
+                    const off = (py * @as(usize, s.phys_w) + px) * 4;
+                    buf[off + 0] = @intFromFloat(@round(sr * src_a + @as(f32, @floatFromInt(buf[off + 0])) * inv_a));
+                    buf[off + 1] = @intFromFloat(@round(sg * src_a + @as(f32, @floatFromInt(buf[off + 1])) * inv_a));
+                    buf[off + 2] = @intFromFloat(@round(sb * src_a + @as(f32, @floatFromInt(buf[off + 2])) * inv_a));
+                    buf[off + 3] = @intFromFloat(@round((src_a + (@as(f32, @floatFromInt(buf[off + 3])) / 255.0) * inv_a) * 255.0));
+                }
+            }
+        }
+    }
     pushOp(win, .{ .kind = .fill_rect, .rect = .{ .x = x, .y = y, .w = w, .h = h } });
 }
 
@@ -830,6 +1029,33 @@ pub fn drawFillRoundRect(dc: OsDrawCtx, x: f32, y: f32, w: f32, h: f32, radius: 
     pushOp(win, .{ .kind = .fill_round_rect, .rect = .{ .x = x, .y = y, .w = w, .h = h }, .a = radius });
 }
 
+pub fn drawShadowRoundRect(
+    dc: OsDrawCtx,
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    radius: f32,
+    blur: f32,
+    offset_x: f32,
+    offset_y: f32,
+    r: f32,
+    g: f32,
+    b: f32,
+    a: f32,
+) void {
+    const win = drawWin(dc) orelse return;
+    pushOp(win, .{
+        .kind = .shadow_round_rect,
+        .rect = .{ .x = x, .y = y, .w = w, .h = h },
+        .color = .{ .r = r, .g = g, .b = b, .a = a },
+        .a = radius,
+        .b = blur,
+        .c = offset_x,
+        .d = offset_y,
+    });
+}
+
 pub fn drawStrokeColor(dc: OsDrawCtx, r: f32, g: f32, b: f32, a: f32) void {
     const win = drawWin(dc) orelse return;
     pushOp(win, .{ .kind = .stroke_color, .color = .{ .r = r, .g = g, .b = b, .a = a } });
@@ -838,6 +1064,37 @@ pub fn drawStrokeColor(dc: OsDrawCtx, r: f32, g: f32, b: f32, a: f32) void {
 pub fn drawLineWidth(dc: OsDrawCtx, width: f32) void {
     const win = drawWin(dc) orelse return;
     pushOp(win, .{ .kind = .line_width, .a = width });
+}
+
+pub fn drawLineCap(dc: OsDrawCtx, cap: u8) void {
+    const win = drawWin(dc) orelse return;
+    if (cap <= @backingInt(types.LineCap.square)) {
+        win.line_cap = @fromBackingInt(cap);
+    }
+    pushOp(win, .{ .kind = .line_cap, .h_align = cap });
+}
+
+pub fn drawLineJoin(dc: OsDrawCtx, join: u8) void {
+    const win = drawWin(dc) orelse return;
+    if (join <= @backingInt(types.LineJoin.bevel)) {
+        win.line_join = @fromBackingInt(join);
+    }
+    pushOp(win, .{ .kind = .line_join, .h_align = join });
+}
+
+pub fn drawLineDash(dc: OsDrawCtx, dashes: ?[*]const f32, count: u32, offset: f32) void {
+    const win = drawWin(dc) orelse return;
+    if (count == 0 or dashes == null) {
+        win.dash_len = 0;
+        win.dash_offset = 0;
+        pushOp(win, .{ .kind = .line_dash, .stops_count = 0, .a = 0 });
+        return;
+    }
+    const n: usize = @min(count, 16);
+    for (0..n) |i| win.dash_buf[i] = dashes.?[i];
+    win.dash_len = @intCast(n);
+    win.dash_offset = offset;
+    pushOp(win, .{ .kind = .line_dash, .stops_count = @intCast(n), .a = offset, .b = dashes.?[0] });
 }
 
 pub fn drawStrokeLine(dc: OsDrawCtx, x0: f32, y0: f32, x1: f32, y1: f32) void {
@@ -907,16 +1164,43 @@ pub fn drawPathFillStroke(dc: OsDrawCtx) void {
 
 pub fn drawSave(dc: OsDrawCtx) void {
     const win = drawWin(dc) orelse return;
+    if (win.state_depth < win.state_stack.len) {
+        win.state_stack[win.state_depth] = .{
+            .font_size = win.font_size,
+            .line_cap = win.line_cap,
+            .line_join = win.line_join,
+            .dash_len = win.dash_len,
+            .dash_offset = win.dash_offset,
+            .dash_buf = win.dash_buf,
+        };
+    }
+    win.state_depth += 1;
     pushOp(win, .{ .kind = .save });
 }
 
 pub fn drawRestore(dc: OsDrawCtx) void {
     const win = drawWin(dc) orelse return;
+    if (win.state_depth > 0) {
+        win.state_depth -= 1;
+        if (win.state_depth < win.state_stack.len) {
+            const snap = win.state_stack[win.state_depth];
+            win.font_size = snap.font_size;
+            win.line_cap = snap.line_cap;
+            win.line_join = snap.line_join;
+            win.dash_len = snap.dash_len;
+            win.dash_offset = snap.dash_offset;
+            win.dash_buf = snap.dash_buf;
+        }
+    }
     pushOp(win, .{ .kind = .restore });
 }
 
 pub fn drawTranslate(dc: OsDrawCtx, tx: f32, ty: f32) void {
     const win = drawWin(dc) orelse return;
+    if (surfaceForDc(dc)) |s| {
+        s.tx += tx;
+        s.ty += ty;
+    }
     pushOp(win, .{ .kind = .translate, .a = tx, .b = ty });
 }
 
@@ -997,12 +1281,59 @@ pub fn drawMeasureText(dc: OsDrawCtx, str: [*:0]const u8) types.TextMetrics {
 
 pub fn drawImage(dc: OsDrawCtx, img: OsImage, x: f32, y: f32) void {
     const win = drawWin(dc) orelse return;
+    if (surfaceForDc(dc)) |s| {
+        if (img) |raw| {
+            const im: *MockImage = @ptrCast(@alignCast(raw));
+            if (im.in_use) {
+                blitImageRectToSurface(s, im, .{ .x = 0, .y = 0, .w = @floatFromInt(im.width), .h = @floatFromInt(im.height) }, .{ .x = x + s.tx, .y = y + s.ty, .w = @floatFromInt(im.width), .h = @floatFromInt(im.height) });
+            }
+        }
+    }
     pushOp(win, .{ .kind = .image, .image = img, .a = x, .b = y });
 }
 
 pub fn drawImageRect(dc: OsDrawCtx, img: OsImage, src: types.Rect, dst: types.Rect) void {
     const win = drawWin(dc) orelse return;
+    if (surfaceForDc(dc)) |s| {
+        if (img) |raw| {
+            const im: *MockImage = @ptrCast(@alignCast(raw));
+            if (im.in_use) {
+                blitImageRectToSurface(s, im, src, .{ .x = dst.x + s.tx, .y = dst.y + s.ty, .w = dst.w, .h = dst.h });
+            }
+        }
+    }
     pushOp(win, .{ .kind = .image_rect, .image = img, .src_rect = src, .rect = dst });
+}
+
+fn blitImageRectToSurface(s: *MockSurface, im: *const MockImage, src: types.Rect, dst: types.Rect) void {
+    const dst_buf = s.rgba orelse return;
+    const src_buf = im.rgba orelse return;
+    if (src.w <= 0 or src.h <= 0 or dst.w <= 0 or dst.h <= 0) return;
+
+    const dx0_i: i32 = @intFromFloat(@floor(dst.x * s.scale));
+    const dy0_i: i32 = @intFromFloat(@floor(dst.y * s.scale));
+    const dx1_i: i32 = @intFromFloat(@ceil((dst.x + dst.w) * s.scale));
+    const dy1_i: i32 = @intFromFloat(@ceil((dst.y + dst.h) * s.scale));
+    const cx0: usize = @intCast(@max(0, @min(@as(i32, @intCast(s.phys_w)), dx0_i)));
+    const cy0: usize = @intCast(@max(0, @min(@as(i32, @intCast(s.phys_h)), dy0_i)));
+    const cx1: usize = @intCast(@max(0, @min(@as(i32, @intCast(s.phys_w)), dx1_i)));
+    const cy1: usize = @intCast(@max(0, @min(@as(i32, @intCast(s.phys_h)), dy1_i)));
+    const out_w = dst.w * s.scale;
+    const out_h = dst.h * s.scale;
+
+    for (cy0..cy1) |py| {
+        const v = (@as(f32, @floatFromInt(py)) + 0.5 - dst.y * s.scale) / out_h;
+        const sy_f = std.math.clamp(src.y + v * src.h, 0.0, @as(f32, @floatFromInt(im.height - 1)));
+        const sy: usize = @intFromFloat(@floor(sy_f));
+        for (cx0..cx1) |px| {
+            const u = (@as(f32, @floatFromInt(px)) + 0.5 - dst.x * s.scale) / out_w;
+            const sx_f = std.math.clamp(src.x + u * src.w, 0.0, @as(f32, @floatFromInt(im.width - 1)));
+            const sx: usize = @intFromFloat(@floor(sx_f));
+            const s_off = (sy * @as(usize, im.width) + sx) * 4;
+            const d_off = (py * @as(usize, s.phys_w) + px) * 4;
+            @memcpy(dst_buf[d_off .. d_off + 4], src_buf[s_off .. s_off + 4]);
+        }
+    }
 }
 
 test "headless backend smoke test" {
