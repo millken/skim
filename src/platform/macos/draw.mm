@@ -259,10 +259,17 @@ void skim_os_draw_shadow_round_rect(
         return;
     }
 
-    // Draw the caster far offscreen and offset the shadow back into place so only
-    // the native CoreGraphics Gaussian shadow renders behind the rounded rect.
+    // Draw the caster strictly outside the active context/clip bounds and offset
+    // the shadow back into place so only the native CoreGraphics Gaussian shadow
+    // renders behind the rounded rect (avoiding visible ghost casters on wide/fullscreen windows).
     // Negate offset_y because CGContextSetShadowWithColor uses unflipped Y.
-    float shift = w + bl * 4.0f + 1000.0f;
+    float pad = std::ceil(bl * 3.0f) + 4.0f;
+    float maxRight = (float)c->width;
+    CGRect clipBounds = CGContextGetClipBoundingBox(c->cg);
+    if (!CGRectIsNull(clipBounds) && !CGRectIsInfinite(clipBounds)) {
+        maxRight = std::max(maxRight, (float)CGRectGetMaxX(clipBounds));
+    }
+    float shift = std::max(w, maxRight - x) + pad * 2.0f + 1024.0f;
     CGPathRef path = skim_create_rounded_rect_path(x + shift, y, w, h, radius);
     if (!path) return;
 
