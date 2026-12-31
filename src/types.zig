@@ -170,7 +170,8 @@ pub const WindowFlags = packed struct(u32) {
     exclude_from_capture: bool = false,
     no_shadow: bool = false,
     non_activating: bool = false,
-    _: u21 = 0,
+    fullscreen: bool = false,
+    _: u20 = 0,
 };
 
 pub const CursorShape = enum(u8) {

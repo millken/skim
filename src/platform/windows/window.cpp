@@ -429,8 +429,12 @@ void compute_styles(SkimWindowFlags flags, DWORD& style, DWORD& ex_style) {
     bool transparent = (flags & SKIM_WIN_TRANSPARENT) != 0;
     bool always_on_top = (flags & SKIM_WIN_ALWAYS_ON_TOP) != 0;
     bool non_activating = (flags & SKIM_WIN_NON_ACTIVATING) != 0;
+    bool fullscreen = (flags & SKIM_WIN_FULLSCREEN) != 0;
 
-    if (transparent) {
+    if (fullscreen) {
+        style = WS_POPUP;
+        ex_style |= WS_EX_TOPMOST | WS_EX_TOOLWINDOW;
+    } else if (transparent) {
         style = WS_POPUP;
         ex_style |= WS_EX_LAYERED;
         if (always_on_top || non_activating) {

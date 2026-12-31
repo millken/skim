@@ -96,6 +96,7 @@ enum {
     SKIM_WIN_EXCLUDE_FROM_CAPTURE = 1u << 8,
     SKIM_WIN_NO_SHADOW            = 1u << 9,
     SKIM_WIN_NON_ACTIVATING       = 1u << 10,
+    SKIM_WIN_FULLSCREEN           = 1u << 11,
 };
 
 enum {

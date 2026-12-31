@@ -663,13 +663,20 @@ SkimWindow skim_os_window_create(
     bool always_on_top = (flags & SKIM_WIN_ALWAYS_ON_TOP) != 0;
     bool no_shadow = (flags & SKIM_WIN_NO_SHADOW) != 0;
     bool non_activating = (flags & SKIM_WIN_NON_ACTIVATING) != 0;
+    bool fullscreen = (flags & SKIM_WIN_FULLSCREEN) != 0;
 
     gtk_window_set_title(GTK_WINDOW(win), title ? title : "");
-    gtk_window_set_decorated(GTK_WINDOW(win), (has_title && !no_shadow) ? TRUE : FALSE);
-    gtk_window_set_resizable(GTK_WINDOW(win), resizable ? TRUE : FALSE);
+    gtk_window_set_decorated(GTK_WINDOW(win), (!fullscreen && has_title && !no_shadow) ? TRUE : FALSE);
+    /* X11 WMs such as xfwm4 may refuse/glitch _NET_WM_STATE_FULLSCREEN if resizable is FALSE. */
+    gtk_window_set_resizable(GTK_WINDOW(win), (fullscreen || resizable) ? TRUE : FALSE);
 
-    if (always_on_top) {
+    if (always_on_top || fullscreen) {
         gtk_window_set_keep_above(GTK_WINDOW(win), TRUE);
+    }
+    if (fullscreen || (!has_title && always_on_top)) {
+        gtk_window_set_skip_taskbar_hint(GTK_WINDOW(win), TRUE);
+        gtk_window_set_skip_pager_hint(GTK_WINDOW(win), TRUE);
+        gtk_widget_set_app_paintable(win, TRUE);
     }
     if (non_activating) {
         gtk_window_set_accept_focus(GTK_WINDOW(win), FALSE);
@@ -710,7 +717,7 @@ SkimWindow skim_os_window_create(
         GDK_ENTER_NOTIFY_MASK | GDK_LEAVE_NOTIFY_MASK |
         GDK_FOCUS_CHANGE_MASK
     );
-    if (transparent) {
+    if (transparent || fullscreen || (!has_title && always_on_top)) {
         gtk_widget_set_app_paintable(w->area, TRUE);
     }
     if (has_border && (!has_title || no_shadow)) {
@@ -747,6 +754,27 @@ SkimWindow skim_os_window_create(
     g_signal_connect(w->area, "focus-in-event", G_CALLBACK(on_focus_in), w);
     g_signal_connect(w->area, "focus-out-event", G_CALLBACK(on_focus_out), w);
     g_signal_connect(w->area, "size-allocate", G_CALLBACK(on_area_size_allocate), w);
+
+    if (fullscreen) {
+        GdkScreen* screen = gtk_widget_get_screen(win);
+        GdkDisplay* display = screen ? gdk_screen_get_display(screen) : gdk_display_get_default();
+        if (screen && display) {
+            gint mon_idx = 0;
+            int cx = (int)round((double)(frame.x + frame.w * 0.5f));
+            int cy = (int)round((double)(frame.y + frame.h * 0.5f));
+            GdkMonitor* target_mon = gdk_display_get_monitor_at_point(display, cx, cy);
+            int n_mons = gdk_display_get_n_monitors(display);
+            for (int i = 0; i < n_mons; i++) {
+                if (gdk_display_get_monitor(display, i) == target_mon) {
+                    mon_idx = i;
+                    break;
+                }
+            }
+            gtk_window_fullscreen_on_monitor(GTK_WINDOW(win), screen, mon_idx);
+        } else {
+            gtk_window_fullscreen(GTK_WINDOW(win));
+        }
+    }
 
     return (SkimWindow)w;
 }
@@ -833,6 +861,9 @@ void skim_os_window_show(SkimWindow win) {
     SkimWin* w = (SkimWin*)win;
     if (!w || !w->win) return;
     gtk_widget_show(w->win);
+    if ((w->flags & SKIM_WIN_FULLSCREEN) != 0 && (w->flags & SKIM_WIN_NON_ACTIVATING) == 0) {
+        gtk_window_present(GTK_WINDOW(w->win));
+    }
     if (w->hit_mode >= 0) {
         skim_lin_apply_hit_regions(w);
     }

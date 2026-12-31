@@ -808,7 +808,8 @@ SkimWindow skim_os_window_create(
     @autoreleasepool {
         bool nonActivating = (flags & SKIM_WIN_NON_ACTIVATING) != 0;
         bool alwaysOnTop = (flags & SKIM_WIN_ALWAYS_ON_TOP) != 0;
-        bool usePanel = alwaysOnTop || nonActivating;
+        bool fullscreen = (flags & SKIM_WIN_FULLSCREEN) != 0;
+        bool usePanel = alwaysOnTop || nonActivating || fullscreen;
 
         NSWindowStyleMask styleMask = 0;
         if (flags & SKIM_WIN_TITLE)    styleMask |= NSWindowStyleMaskTitled;
@@ -871,8 +872,8 @@ SkimWindow skim_os_window_create(
             }
         }
 
-        if (alwaysOnTop) {
-            window.level = NSStatusWindowLevel;
+        if (fullscreen || alwaysOnTop) {
+            window.level = fullscreen ? NSScreenSaverWindowLevel : NSStatusWindowLevel;
             window.collectionBehavior =
                 NSWindowCollectionBehaviorCanJoinAllSpaces |
                 NSWindowCollectionBehaviorFullScreenAuxiliary |
