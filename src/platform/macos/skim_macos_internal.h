@@ -66,6 +66,7 @@ struct SkimGState {
     float textR, textG, textB, textA;
     uint8_t hAlign;
     uint8_t vAlign;
+    uint8_t imageFilter;
 };
 
 @interface SkimDrawContext : NSObject {

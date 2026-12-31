@@ -309,6 +309,20 @@ float skim_os_app_ui_scale(void) {
     return 1.0f;
 }
 
+bool skim_os_app_is_dark_mode(void) {
+    DWORD val = 1;
+    DWORD sz = sizeof(val);
+    LONG st = RegGetValueW(
+        HKEY_CURRENT_USER,
+        L"Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize",
+        L"AppsUseLightTheme",
+        RRF_RT_REG_DWORD,
+        nullptr,
+        &val,
+        &sz);
+    return (st == ERROR_SUCCESS && val == 0);
+}
+
 const char* skim_os_app_preferred_language(void) {
     thread_local char buf[LOCALE_NAME_MAX_LENGTH * 4];
     buf[0] = '\0';

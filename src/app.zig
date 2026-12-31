@@ -29,6 +29,10 @@ pub const App = struct {
         return platform.backend.appPreferredLanguage();
     }
 
+    pub fn isDarkMode() bool {
+        return platform.backend.appIsDarkMode();
+    }
+
     pub fn dispatchMain(ctx_ptr: anytype, comptime cb: fn (@TypeOf(ctx_ptr)) void) void {
         const Ptr = @TypeOf(ctx_ptr);
         comptime assertSinglePointer(Ptr);

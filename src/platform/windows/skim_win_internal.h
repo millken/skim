@@ -153,9 +153,14 @@ struct PathCmd {
     float x1, y1, x2, y2, x3, y3;
 };
 
+enum class ClipKind : uint8_t {
+    AxisAligned,
+    Layer,
+};
+
 struct DrawState {
     D2D1_MATRIX_3X2_F transform;
-    int clip_count;
+    size_t clip_count;
     float fill_r, fill_g, fill_b, fill_a;
     float stroke_r, stroke_g, stroke_b, stroke_a;
     float line_width;
@@ -169,6 +174,8 @@ struct DrawState {
     uint8_t v_align;
     std::wstring font_family;
     float font_size;
+    uint8_t font_style = 0;
+    uint8_t image_filter = SKIM_IMAGE_FILTER_LINEAR;
 };
 
 /* Transient per-paint DrawContext (owned by draw.cpp) */
@@ -180,6 +187,7 @@ struct SkimWinDrawCtx {
     IDWriteTextFormat* text_format = nullptr;
     std::wstring format_family;
     float format_size = 0.0f;
+    uint8_t format_style = 0;
 
     bool valid = false;
     float width = 0.0f;
@@ -197,11 +205,13 @@ struct SkimWinDrawCtx {
 
     std::wstring font_family = L"Segoe UI";
     float font_size = 13.0f;
+    uint8_t font_style = 0;
+    uint8_t image_filter = SKIM_IMAGE_FILTER_LINEAR;
     float text_r = 0.0f, text_g = 0.0f, text_b = 0.0f, text_a = 1.0f;
     uint8_t h_align = SKIM_ALIGN_LEFT;
     uint8_t v_align = SKIM_ALIGN_TOP;
 
-    int pushed_clips = 0;
+    std::vector<ClipKind> pushed_clips;
     std::vector<DrawState> save_stack;
     std::vector<PathCmd> path_cmds;
     bool has_path_point = false;
@@ -210,6 +220,7 @@ struct SkimWinDrawCtx {
 
     void begin(ID2D1RenderTarget* target, float w, float h, SkimRect dirty_rect);
     void end();
+    void pop_one_clip();
     ID2D1SolidColorBrush* get_brush(float r, float g, float b, float a);
     ID2D1StrokeStyle* get_stroke_style();
     IDWriteTextFormat* get_text_format();

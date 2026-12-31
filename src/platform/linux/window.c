@@ -910,6 +910,57 @@ void skim_os_window_redraw_rect(SkimWindow win, SkimRect rect) {
     gtk_widget_queue_draw_area(w->area, x, y, rw, rh);
 }
 
+void skim_os_window_set_opacity(SkimWindow win, float alpha) {
+    SkimWin* w = (SkimWin*)win;
+    if (!w || !w->win) return;
+    float a = isnan(alpha) ? 1.0f : alpha;
+    if (a < 0.0f) a = 0.0f;
+    if (a > 1.0f) a = 1.0f;
+    gtk_widget_set_opacity(w->win, (double)a);
+}
+
+static void skim_lin_free_pixbuf_pixels(guchar* pixels, gpointer data) {
+    (void)data;
+    g_free(pixels);
+}
+
+void skim_os_window_set_icon(SkimWindow win, uint32_t width, uint32_t height, const uint8_t* rgba) {
+    SkimWin* w = (SkimWin*)win;
+    if (!w || !w->win || width == 0 || height == 0 || width > 16384 || height > 16384 || !rgba) return;
+    if ((size_t)width > SIZE_MAX / 4 || (size_t)height > (SIZE_MAX / 4) / (size_t)width) return;
+    size_t row_bytes = (size_t)width * 4u;
+    size_t byte_len = row_bytes * (size_t)height;
+    guchar* copy = (guchar*)g_malloc(byte_len);
+    if (!copy) return;
+    memcpy(copy, rgba, byte_len);
+    GdkPixbuf* pb = gdk_pixbuf_new_from_data(
+        copy,
+        GDK_COLORSPACE_RGB,
+        TRUE,
+        8,
+        (int)width,
+        (int)height,
+        (int)row_bytes,
+        skim_lin_free_pixbuf_pixels,
+        NULL
+    );
+    if (pb) {
+        gtk_window_set_icon(GTK_WINDOW(w->win), pb);
+        g_object_unref(pb);
+    } else {
+        g_free(copy);
+    }
+}
+
+void skim_os_window_focus(SkimWindow win) {
+    SkimWin* w = (SkimWin*)win;
+    if (!w || !w->win) return;
+    gtk_window_present(GTK_WINDOW(w->win));
+    if ((w->flags & SKIM_WIN_NON_ACTIVATING) == 0 && w->area) {
+        gtk_widget_grab_focus(w->area);
+    }
+}
+
 void skim_os_window_set_cursor(SkimWindow win, uint8_t shape) {
     SkimWin* w = (SkimWin*)win;
     if (!w) return;

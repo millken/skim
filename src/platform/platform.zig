@@ -1,10 +1,10 @@
 //! Platform backend selection.
-//! Switches on `build_options.headless` first, then `builtin.target.os.tag`.
+//! Switches on `skim_options.skim_headless` first, then `builtin.target.os.tag`.
 
 const builtin = @import("builtin");
-const build_options = @import("build_options");
+const skim_options = @import("skim_options");
 
-pub const is_headless: bool = build_options.headless;
+pub const is_headless: bool = skim_options.skim_headless;
 
 pub const backend = if (is_headless)
     @import("headless.zig")

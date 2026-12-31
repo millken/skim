@@ -207,6 +207,17 @@ pub const LineJoin = enum(u8) {
     bevel = 2,
 };
 
+pub const ImageFilter = enum(u8) {
+    linear = 0,
+    nearest = 1,
+};
+
+pub const FontStyle = packed struct(u8) {
+    bold: bool = false,
+    italic: bool = false,
+    _: u6 = 0,
+};
+
 pub const Key = enum(u16) {
     undefined = 0,
     a = 1,

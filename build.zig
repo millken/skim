@@ -9,8 +9,8 @@ pub fn build(b: *std.Build) void {
     const optimize = b.standardOptimizeOption(.{});
     const headless = b.option(bool, "headless", "Build with the pure-memory headless backend") orelse false;
 
-    const build_options = b.addOptions();
-    build_options.addOption(bool, "headless", headless);
+    const skim_options = b.addOptions();
+    skim_options.addOption(bool, "skim_headless", headless);
 
     const skim_mod = b.createModule(.{
         .root_source_file = b.path("src/root.zig"),
@@ -18,7 +18,7 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
         .link_libc = !headless,
     });
-    skim_mod.addOptions("build_options", build_options);
+    skim_mod.addOptions("skim_options", skim_options);
     if (!headless) configurePlatform(skim_mod, b, target.result.os.tag);
 
     const skim_public = b.addModule("skim", .{
@@ -27,7 +27,7 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
         .link_libc = !headless,
     });
-    skim_public.addOptions("build_options", build_options);
+    skim_public.addOptions("skim_options", skim_options);
     if (!headless) configurePlatform(skim_public, b, target.result.os.tag);
 
     const skim_lib = b.addLibrary(.{
@@ -64,14 +64,14 @@ pub fn build(b: *std.Build) void {
 
     // Headless unit tests always force headless=true regardless of -Dheadless.
     const headless_options = b.addOptions();
-    headless_options.addOption(bool, "headless", true);
+    headless_options.addOption(bool, "skim_headless", true);
 
     const headless_test_mod = b.createModule(.{
         .root_source_file = b.path("src/root.zig"),
         .target = target,
         .optimize = optimize,
     });
-    headless_test_mod.addOptions("build_options", headless_options);
+    headless_test_mod.addOptions("skim_options", headless_options);
 
     const headless_tests = b.addTest(.{
         .root_module = headless_test_mod,

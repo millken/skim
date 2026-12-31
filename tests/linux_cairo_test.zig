@@ -97,6 +97,7 @@ extern "c" fn skim_os_draw_translate(dc: ?*anyopaque, tx: f32, ty: f32) void;
 extern "c" fn skim_os_draw_scale(dc: ?*anyopaque, sx: f32, sy: f32) void;
 extern "c" fn skim_os_draw_rotate(dc: ?*anyopaque, radians: f32) void;
 extern "c" fn skim_os_draw_clip_rect(dc: ?*anyopaque, x: f32, y: f32, w: f32, h: f32) void;
+extern "c" fn skim_os_draw_clip_round_rect(dc: ?*anyopaque, x: f32, y: f32, w: f32, h: f32, radius: f32) void;
 extern "c" fn skim_os_draw_fill_linear_gradient(
     dc: ?*anyopaque,
     x0: f32,
@@ -108,14 +109,17 @@ extern "c" fn skim_os_draw_fill_linear_gradient(
     n: u32,
 ) void;
 extern "c" fn skim_os_draw_font(dc: ?*anyopaque, family: [*:0]const u8, size: f32) void;
+extern "c" fn skim_os_draw_font_styled(dc: ?*anyopaque, family: [*:0]const u8, size: f32, style_flags: u8) void;
 extern "c" fn skim_os_draw_text_color(dc: ?*anyopaque, r: f32, g: f32, b: f32, a: f32) void;
 extern "c" fn skim_os_draw_text_align(dc: ?*anyopaque, h_align: u8, v_align: u8) void;
 extern "c" fn skim_os_draw_text(dc: ?*anyopaque, str: [*:0]const u8, x: f32, y: f32) void;
 extern "c" fn skim_os_draw_measure_text(dc: ?*anyopaque, str: [*:0]const u8) TextMetrics;
 extern "c" fn skim_os_image_from_rgba(width: u32, height: u32, stride: u32, rgba: [*]const u8) ?*anyopaque;
 extern "c" fn skim_os_image_destroy(img: ?*anyopaque) void;
+extern "c" fn skim_os_draw_image_filter(dc: ?*anyopaque, filter: u8) void;
 extern "c" fn skim_os_draw_image_rect(dc: ?*anyopaque, img: ?*anyopaque, src: Rect, dst: Rect) void;
 
+extern "c" fn skim_os_app_is_dark_mode() bool;
 extern "c" fn skim_os_capabilities() Capabilities;
 extern "c" fn skim_os_window_capabilities(win: ?*anyopaque) Capabilities;
 extern "c" fn skim_os_screen_count() u32;
@@ -466,4 +470,91 @@ test "skim_os_surface HiDPI offscreen render, image blit, and unpremultiplied RG
     try testing.expect(buf[ov + 1] > buf[ov + 0]);
     try testing.expect(buf[ov + 1] > 130);
     try testing.expectEqual(@as(u8, 255), buf[ov + 3]);
+}
+
+test "clipRoundRect masks sharp corners and respects save/restore" {
+    const os = skim_lin_test_offscreen_create(60, 60) orelse return error.OutOfMemory;
+    defer skim_lin_test_offscreen_destroy(os);
+    const dc = skim_lin_test_offscreen_dc(os);
+
+    skim_os_draw_save(dc);
+    skim_os_draw_clip_round_rect(dc, 10, 10, 40, 40, 12);
+    skim_os_draw_fill_color(dc, 1.0, 0.0, 0.0, 1.0);
+    skim_os_draw_fill_rect(dc, 0, 0, 60, 60);
+    skim_os_draw_restore(dc);
+
+    skim_os_draw_fill_color(dc, 0.0, 0.0, 1.0, 1.0);
+    skim_os_draw_fill_rect(dc, 0, 52, 8, 8);
+    skim_lin_test_offscreen_flush(os);
+
+    const center = try readPixel(os, 30, 30);
+    try testing.expectEqual(Pixel{ .r = 255, .g = 0, .b = 0, .a = 255 }, center);
+
+    const sharp_corner = try readPixel(os, 11, 11);
+    try testing.expectEqual(@as(u8, 0), sharp_corner.a);
+
+    const outside = try readPixel(os, 5, 5);
+    try testing.expectEqual(@as(u8, 0), outside.a);
+
+    const after_restore = try readPixel(os, 4, 56);
+    try testing.expectEqual(Pixel{ .r = 0, .g = 0, .b = 255, .a = 255 }, after_restore);
+}
+
+test "imageFilter switches nearest vs linear and respects save/restore" {
+    const os = skim_lin_test_offscreen_create(20, 30) orelse return error.OutOfMemory;
+    defer skim_lin_test_offscreen_destroy(os);
+    const dc = skim_lin_test_offscreen_dc(os);
+
+    // 2x1 image: left=red, right=blue
+    const rgba = [_]u8{
+        255, 0, 0,   255,
+        0,   0, 255, 255,
+    };
+    const img = skim_os_image_from_rgba(2, 1, 8, &rgba) orelse return error.ImageCreateFailed;
+    defer skim_os_image_destroy(img);
+
+    // Default linear (y=0..10)
+    skim_os_draw_image_rect(dc, img, .{ .x = 0, .y = 0, .w = 2, .h = 1 }, .{ .x = 0, .y = 0, .w = 20, .h = 10 });
+
+    // Nearest inside save/restore (y=10..20)
+    skim_os_draw_save(dc);
+    skim_os_draw_image_filter(dc, 1);
+    skim_os_draw_image_rect(dc, img, .{ .x = 0, .y = 0, .w = 2, .h = 1 }, .{ .x = 0, .y = 10, .w = 20, .h = 10 });
+    skim_os_draw_restore(dc);
+
+    // Restored linear (y=20..30)
+    skim_os_draw_image_rect(dc, img, .{ .x = 0, .y = 0, .w = 2, .h = 1 }, .{ .x = 0, .y = 20, .w = 20, .h = 10 });
+    skim_lin_test_offscreen_flush(os);
+
+    const lin_mid = try readPixel(os, 9, 5);
+    try testing.expect(lin_mid.r > 10 and lin_mid.b > 10);
+
+    const near_l = try readPixel(os, 9, 15);
+    const near_r = try readPixel(os, 10, 15);
+    try testing.expectEqual(Pixel{ .r = 255, .g = 0, .b = 0, .a = 255 }, near_l);
+    try testing.expectEqual(Pixel{ .r = 0, .g = 0, .b = 255, .a = 255 }, near_r);
+
+    const restored_mid = try readPixel(os, 9, 25);
+    try testing.expect(restored_mid.r > 10 and restored_mid.b > 10);
+}
+
+test "fontStyled and app isDarkMode work offscreen" {
+    const os = skim_lin_test_offscreen_create(200, 80) orelse return error.OutOfMemory;
+    defer skim_lin_test_offscreen_destroy(os);
+    const dc = skim_lin_test_offscreen_dc(os);
+
+    skim_os_draw_font(dc, "sans-serif", 16.0);
+    const m_reg = skim_os_draw_measure_text(dc, "Skim Bold Test");
+
+    skim_os_draw_font_styled(dc, "sans-serif", 16.0, 3); // bold | italic
+    const m_bi = skim_os_draw_measure_text(dc, "Skim Bold Test");
+    try testing.expect(m_bi.width > 0.0);
+    try testing.expect(m_bi.height > 0.0);
+    try testing.expect(m_reg.width > 0.0);
+
+    skim_os_draw_text_color(dc, 1.0, 1.0, 1.0, 1.0);
+    skim_os_draw_text(dc, "Skim Bold Test", 10.0, 20.0);
+    skim_lin_test_offscreen_flush(os);
+
+    _ = skim_os_app_is_dark_mode();
 }

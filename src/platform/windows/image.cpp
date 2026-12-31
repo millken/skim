@@ -70,6 +70,14 @@ void skim_os_image_destroy(SkimImage img) {
     delete static_cast<skim_win::SkimWinImage*>(img);
 }
 
+void skim_os_draw_image_filter(SkimDrawCtx dc, uint8_t filter) {
+    auto* c = static_cast<skim_win::SkimWinDrawCtx*>(dc);
+    if (!c || !c->valid) return;
+    c->image_filter = (filter == SKIM_IMAGE_FILTER_NEAREST)
+        ? SKIM_IMAGE_FILTER_NEAREST
+        : SKIM_IMAGE_FILTER_LINEAR;
+}
+
 void skim_os_draw_image(SkimDrawCtx dc, SkimImage img, float x, float y) {
     auto* c = static_cast<skim_win::SkimWinDrawCtx*>(dc);
     auto* im = static_cast<const skim_win::SkimWinImage*>(img);
@@ -81,7 +89,10 @@ void skim_os_draw_image(SkimDrawCtx dc, SkimImage img, float x, float y) {
         x, y,
         x + static_cast<float>(im->width),
         y + static_cast<float>(im->height));
-    c->rt->DrawBitmap(bmp, dst, 1.0f, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, nullptr);
+    D2D1_BITMAP_INTERPOLATION_MODE mode = (c->image_filter == SKIM_IMAGE_FILTER_NEAREST)
+        ? D2D1_BITMAP_INTERPOLATION_MODE_NEAREST_NEIGHBOR
+        : D2D1_BITMAP_INTERPOLATION_MODE_LINEAR;
+    c->rt->DrawBitmap(bmp, dst, 1.0f, mode, nullptr);
     bmp->Release();
 }
 
@@ -95,7 +106,10 @@ void skim_os_draw_image_rect(SkimDrawCtx dc, SkimImage img, SkimRect src, SkimRe
     if (!bmp) return;
     D2D1_RECT_F src_rc = D2D1::RectF(src.x, src.y, src.x + src.w, src.y + src.h);
     D2D1_RECT_F dst_rc = D2D1::RectF(dst.x, dst.y, dst.x + dst.w, dst.y + dst.h);
-    c->rt->DrawBitmap(bmp, dst_rc, 1.0f, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, &src_rc);
+    D2D1_BITMAP_INTERPOLATION_MODE mode = (c->image_filter == SKIM_IMAGE_FILTER_NEAREST)
+        ? D2D1_BITMAP_INTERPOLATION_MODE_NEAREST_NEIGHBOR
+        : D2D1_BITMAP_INTERPOLATION_MODE_LINEAR;
+    c->rt->DrawBitmap(bmp, dst_rc, 1.0f, mode, &src_rc);
     bmp->Release();
 }
 

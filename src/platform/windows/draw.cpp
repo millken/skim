@@ -30,12 +30,14 @@ void SkimWinDrawCtx::begin(ID2D1RenderTarget* target, float w, float h, SkimRect
 
     font_family = L"Segoe UI";
     font_size = 13.0f;
+    font_style = 0;
+    image_filter = SKIM_IMAGE_FILTER_LINEAR;
     text_r = text_g = text_b = 0.0f;
     text_a = 1.0f;
     h_align = SKIM_ALIGN_LEFT;
     v_align = SKIM_ALIGN_TOP;
 
-    pushed_clips = 0;
+    pushed_clips.clear();
     save_stack.clear();
     path_cmds.clear();
     has_path_point = false;
@@ -43,12 +45,24 @@ void SkimWinDrawCtx::begin(ID2D1RenderTarget* target, float w, float h, SkimRect
     path_cur_y = 0.0f;
 }
 
+void SkimWinDrawCtx::pop_one_clip() {
+    if (!rt || pushed_clips.empty()) return;
+    ClipKind k = pushed_clips.back();
+    pushed_clips.pop_back();
+    if (k == ClipKind::Layer) {
+        rt->PopLayer();
+    } else {
+        rt->PopAxisAlignedClip();
+    }
+}
+
 void SkimWinDrawCtx::end() {
     if (rt) {
-        while (pushed_clips > 0) {
-            rt->PopAxisAlignedClip();
-            pushed_clips--;
+        while (!pushed_clips.empty()) {
+            pop_one_clip();
         }
+    } else {
+        pushed_clips.clear();
     }
     save_stack.clear();
     path_cmds.clear();
@@ -62,6 +76,7 @@ void SkimWinDrawCtx::release_resources() {
     safe_release(text_format);
     format_family.clear();
     format_size = 0.0f;
+    format_style = 0;
     rt = nullptr;
 }
 
@@ -132,15 +147,21 @@ IDWriteTextFormat* SkimWinDrawCtx::get_text_format() {
     if (!dw) return nullptr;
     float sz = font_size > 1.0f ? font_size : 1.0f;
     const wchar_t* fam = font_family.empty() ? L"Segoe UI" : font_family.c_str();
-    if (text_format && format_size == sz && format_family == fam) {
+    if (text_format && format_size == sz && format_style == font_style && format_family == fam) {
         return text_format;
     }
     safe_release(text_format);
+    DWRITE_FONT_WEIGHT weight = (font_style & SKIM_FONT_STYLE_BOLD)
+        ? DWRITE_FONT_WEIGHT_BOLD
+        : DWRITE_FONT_WEIGHT_NORMAL;
+    DWRITE_FONT_STYLE dstyle = (font_style & SKIM_FONT_STYLE_ITALIC)
+        ? DWRITE_FONT_STYLE_ITALIC
+        : DWRITE_FONT_STYLE_NORMAL;
     HRESULT hr = dw->CreateTextFormat(
         fam,
         nullptr,
-        DWRITE_FONT_WEIGHT_NORMAL,
-        DWRITE_FONT_STYLE_NORMAL,
+        weight,
+        dstyle,
         DWRITE_FONT_STRETCH_NORMAL,
         sz,
         L"",
@@ -149,8 +170,8 @@ IDWriteTextFormat* SkimWinDrawCtx::get_text_format() {
         hr = dw->CreateTextFormat(
             L"Segoe UI",
             nullptr,
-            DWRITE_FONT_WEIGHT_NORMAL,
-            DWRITE_FONT_STYLE_NORMAL,
+            weight,
+            dstyle,
             DWRITE_FONT_STRETCH_NORMAL,
             sz,
             L"",
@@ -163,6 +184,7 @@ IDWriteTextFormat* SkimWinDrawCtx::get_text_format() {
     text_format->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
     format_family = fam;
     format_size = sz;
+    format_style = font_style;
     return text_format;
 }
 
@@ -630,7 +652,7 @@ void skim_os_draw_save(SkimDrawCtx dc) {
     if (!c) return;
     skim_win::DrawState st;
     c->rt->GetTransform(&st.transform);
-    st.clip_count = c->pushed_clips;
+    st.clip_count = c->pushed_clips.size();
     st.fill_r = c->fill_r; st.fill_g = c->fill_g; st.fill_b = c->fill_b; st.fill_a = c->fill_a;
     st.stroke_r = c->stroke_r; st.stroke_g = c->stroke_g; st.stroke_b = c->stroke_b; st.stroke_a = c->stroke_a;
     st.line_width = c->line_width;
@@ -644,6 +666,8 @@ void skim_os_draw_save(SkimDrawCtx dc) {
     st.v_align = c->v_align;
     st.font_family = c->font_family;
     st.font_size = c->font_size;
+    st.font_style = c->font_style;
+    st.image_filter = c->image_filter;
     c->save_stack.push_back(std::move(st));
 }
 
@@ -653,9 +677,8 @@ void skim_os_draw_restore(SkimDrawCtx dc) {
     skim_win::DrawState st = std::move(c->save_stack.back());
     c->save_stack.pop_back();
 
-    while (c->pushed_clips > st.clip_count) {
-        c->rt->PopAxisAlignedClip();
-        c->pushed_clips--;
+    while (c->pushed_clips.size() > st.clip_count) {
+        c->pop_one_clip();
     }
     c->rt->SetTransform(st.transform);
     c->fill_r = st.fill_r; c->fill_g = st.fill_g; c->fill_b = st.fill_b; c->fill_a = st.fill_a;
@@ -672,6 +695,8 @@ void skim_os_draw_restore(SkimDrawCtx dc) {
     c->v_align = st.v_align;
     c->font_family = std::move(st.font_family);
     c->font_size = st.font_size;
+    c->font_style = st.font_style;
+    c->image_filter = st.image_filter;
 }
 
 void skim_os_draw_translate(SkimDrawCtx dc, float tx, float ty) {
@@ -698,7 +723,40 @@ void skim_os_draw_clip_rect(SkimDrawCtx dc, float x, float y, float w, float h) 
     float x1 = w > 0.0f ? x + w : x;
     float y1 = h > 0.0f ? y + h : y;
     c->rt->PushAxisAlignedClip(D2D1::RectF(x, y, x1, y1), D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
-    c->pushed_clips++;
+    c->pushed_clips.push_back(skim_win::ClipKind::AxisAligned);
+}
+
+void skim_os_draw_clip_round_rect(SkimDrawCtx dc, float x, float y, float w, float h, float radius) {
+    auto* c = skim_win::valid_dc(dc);
+    if (!c) return;
+    if (w <= 0.0f || h <= 0.0f || radius <= 0.0f) {
+        skim_os_draw_clip_rect(dc, x, y, w, h);
+        return;
+    }
+    ID2D1Factory* factory = skim_win::d2d_factory();
+    if (!factory) {
+        skim_os_draw_clip_rect(dc, x, y, w, h);
+        return;
+    }
+    float r = std::max(0.0f, std::min(radius, std::min(w, h) * 0.5f));
+    D2D1_RECT_F bounds = D2D1::RectF(x, y, x + w, y + h);
+    ID2D1RoundedRectangleGeometry* geom = nullptr;
+    if (FAILED(factory->CreateRoundedRectangleGeometry(D2D1::RoundedRect(bounds, r, r), &geom)) || !geom) {
+        skim_os_draw_clip_rect(dc, x, y, w, h);
+        return;
+    }
+    ID2D1Layer* layer = nullptr;
+    if (FAILED(c->rt->CreateLayer(nullptr, &layer)) || !layer) {
+        geom->Release();
+        skim_os_draw_clip_rect(dc, x, y, w, h);
+        return;
+    }
+    c->rt->PushLayer(
+        D2D1::LayerParameters(bounds, geom, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE),
+        layer);
+    layer->Release();
+    geom->Release();
+    c->pushed_clips.push_back(skim_win::ClipKind::Layer);
 }
 
 /* Linear gradient */
@@ -753,6 +811,10 @@ void skim_os_draw_fill_linear_gradient(
 /* Text */
 
 void skim_os_draw_font(SkimDrawCtx dc, const char* family, float size) {
+    skim_os_draw_font_styled(dc, family, size, 0);
+}
+
+void skim_os_draw_font_styled(SkimDrawCtx dc, const char* family, float size, uint8_t style_flags) {
     auto* c = skim_win::valid_dc(dc);
     if (!c) return;
     if (family && family[0] != '\0') {
@@ -761,6 +823,7 @@ void skim_os_draw_font(SkimDrawCtx dc, const char* family, float size) {
         c->font_family = L"Segoe UI";
     }
     c->font_size = size > 1.0f ? size : 1.0f;
+    c->font_style = style_flags;
 }
 
 void skim_os_draw_text_color(SkimDrawCtx dc, float r, float g, float b, float a) {

@@ -74,6 +74,8 @@ void skim_lin_dc_init(SkimDrawCtxImpl* dc, cairo_t* cr, double width, double hei
     dc->state.dash_offset = 0.0;
     dc->state.font_family[0] = '\0';
     dc->state.font_size = 13.0;
+    dc->state.font_style = 0;
+    dc->state.image_filter = SKIM_IMAGE_FILTER_LINEAR;
     dc->state.text_r = 0.0;
     dc->state.text_g = 0.0;
     dc->state.text_b = 0.0;
@@ -495,6 +497,18 @@ void skim_os_draw_clip_rect(SkimDrawCtx dc, float x, float y, float w, float h) 
     cairo_clip(c->cr);
 }
 
+void skim_os_draw_clip_round_rect(SkimDrawCtx dc, float x, float y, float w, float h, float radius) {
+    SkimDrawCtxImpl* c = skim_dc(dc);
+    if (!c) return;
+    cairo_new_path(c->cr);
+    if (w <= 0.0f || h <= 0.0f) {
+        cairo_rectangle(c->cr, x, y, 0.0, 0.0);
+    } else {
+        round_rect_path(c->cr, x, y, w, h, radius);
+    }
+    cairo_clip(c->cr);
+}
+
 /* ---- Gradient ----------------------------------------------------------- */
 
 void skim_os_draw_fill_linear_gradient(
@@ -542,10 +556,20 @@ static PangoFontDescription* make_font_desc(const SkimDrawCtxImpl* c) {
     }
     double size = c->state.font_size > 0.0 ? c->state.font_size : 13.0;
     pango_font_description_set_absolute_size(fd, size * PANGO_SCALE);
+    if (c->state.font_style & SKIM_FONT_STYLE_BOLD) {
+        pango_font_description_set_weight(fd, PANGO_WEIGHT_BOLD);
+    }
+    if (c->state.font_style & SKIM_FONT_STYLE_ITALIC) {
+        pango_font_description_set_style(fd, PANGO_STYLE_ITALIC);
+    }
     return fd;
 }
 
 void skim_os_draw_font(SkimDrawCtx dc, const char* family, float size) {
+    skim_os_draw_font_styled(dc, family, size, 0);
+}
+
+void skim_os_draw_font_styled(SkimDrawCtx dc, const char* family, float size, uint8_t style_flags) {
     SkimDrawCtxImpl* c = skim_dc(dc);
     if (!c) return;
     if (family && family[0] != '\0') {
@@ -554,6 +578,7 @@ void skim_os_draw_font(SkimDrawCtx dc, const char* family, float size) {
         c->state.font_family[0] = '\0';
     }
     c->state.font_size = size > 0.0f ? (double)size : 13.0;
+    c->state.font_style = style_flags;
 }
 
 void skim_os_draw_text_color(SkimDrawCtx dc, float r, float g, float b, float a) {
@@ -646,6 +671,18 @@ SkimTextMetrics skim_os_draw_measure_text(SkimDrawCtx dc, const char* str) {
 
 /* ---- Image -------------------------------------------------------------- */
 
+static inline cairo_filter_t to_cairo_filter(uint8_t filter) {
+    return (filter == SKIM_IMAGE_FILTER_NEAREST) ? CAIRO_FILTER_NEAREST : CAIRO_FILTER_BILINEAR;
+}
+
+void skim_os_draw_image_filter(SkimDrawCtx dc, uint8_t filter) {
+    SkimDrawCtxImpl* c = skim_dc(dc);
+    if (!c) return;
+    c->state.image_filter = (filter == SKIM_IMAGE_FILTER_NEAREST)
+        ? SKIM_IMAGE_FILTER_NEAREST
+        : SKIM_IMAGE_FILTER_LINEAR;
+}
+
 void skim_os_draw_image(SkimDrawCtx dc, SkimImage img, float x, float y) {
     SkimDrawCtxImpl* c = skim_dc(dc);
     SkimImageImpl* im = (SkimImageImpl*)img;
@@ -653,6 +690,10 @@ void skim_os_draw_image(SkimDrawCtx dc, SkimImage img, float x, float y) {
 
     cairo_save(c->cr);
     cairo_set_source_surface(c->cr, im->surface, x, y);
+    cairo_pattern_t* pat = cairo_get_source(c->cr);
+    if (pat) {
+        cairo_pattern_set_filter(pat, to_cairo_filter(c->state.image_filter));
+    }
     cairo_paint(c->cr);
     cairo_restore(c->cr);
 }
@@ -672,14 +713,34 @@ void skim_os_draw_image_rect(SkimDrawCtx dc, SkimImage img, SkimRect src, SkimRe
     double sy = (double)dst.h / (double)src.h;
     cairo_translate(c->cr, dst.x, dst.y);
     cairo_scale(c->cr, sx, sy);
-    cairo_set_source_surface(c->cr, im->surface, -src.x, -src.y);
+
+    cairo_surface_t* sub = NULL;
+    bool in_bounds = (src.x >= 0.0f && src.y >= 0.0f &&
+                      src.x + src.w <= (float)im->width &&
+                      src.y + src.h <= (float)im->height);
+    bool is_aligned = (floorf(src.x) == src.x && floorf(src.y) == src.y &&
+                       floorf(src.w) == src.w && floorf(src.h) == src.h);
+    bool is_sub = in_bounds && is_aligned &&
+                  (src.x > 0.0f || src.y > 0.0f ||
+                   src.w < (float)im->width || src.h < (float)im->height);
+    if (is_sub) {
+        sub = cairo_surface_create_for_rectangle(im->surface, src.x, src.y, src.w, src.h);
+    }
+    if (sub && cairo_surface_status(sub) == CAIRO_STATUS_SUCCESS) {
+        cairo_set_source_surface(c->cr, sub, 0.0, 0.0);
+    } else {
+        cairo_set_source_surface(c->cr, im->surface, -src.x, -src.y);
+    }
     cairo_pattern_t* pat = cairo_get_source(c->cr);
     if (pat) {
-        cairo_pattern_set_filter(pat, CAIRO_FILTER_NEAREST);
+        cairo_pattern_set_filter(pat, to_cairo_filter(c->state.image_filter));
         cairo_pattern_set_extend(pat, CAIRO_EXTEND_PAD);
     }
     cairo_paint(c->cr);
     cairo_restore(c->cr);
+    if (sub) {
+        cairo_surface_destroy(sub);
+    }
 }
 
 /* ============================================================================

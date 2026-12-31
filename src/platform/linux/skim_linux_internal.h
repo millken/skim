@@ -38,6 +38,8 @@ typedef struct {
     /* Text state, reset at the start of every draw pass. */
     char font_family[128];
     double font_size;
+    uint8_t font_style;
+    uint8_t image_filter;
     double text_r, text_g, text_b, text_a;
     uint8_t h_align;
     uint8_t v_align;

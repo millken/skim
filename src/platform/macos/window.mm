@@ -1036,6 +1036,36 @@ void skim_os_window_redraw_rect(SkimWindow win, SkimRect rect) {
     }
 }
 
+void skim_os_window_set_opacity(SkimWindow win, float alpha) {
+    SkimWindowHandle* h = skim_win_handle(win);
+    if (!h) return;
+    float a = !(alpha == alpha) ? 1.0f : alpha;
+    if (a < 0.0f) a = 0.0f;
+    if (a > 1.0f) a = 1.0f;
+    @autoreleasepool {
+        [h->window setAlphaValue:(CGFloat)a];
+    }
+}
+
+void skim_os_window_set_icon(SkimWindow win, uint32_t width, uint32_t height, const uint8_t* rgba) {
+    (void)win;
+    (void)width;
+    (void)height;
+    (void)rgba;
+}
+
+void skim_os_window_focus(SkimWindow win) {
+    SkimWindowHandle* h = skim_win_handle(win);
+    if (!h) return;
+    @autoreleasepool {
+        if ([h->window isMiniaturized]) {
+            [h->window deminiaturize:nil];
+        }
+        [NSApp activateIgnoringOtherApps:YES];
+        [h->window makeKeyAndOrderFront:nil];
+    }
+}
+
 void skim_os_window_set_cursor(SkimWindow win, uint8_t shape) {
     SkimWindowHandle* h = skim_win_handle(win);
     if (!h) return;

@@ -17,6 +17,8 @@ struct SkimWinWindow {
     SkimWindowFlags flags = 0;
     SkimWindowCallbacks cbs = {};
     float scale = 1.0f;
+    float opacity = 1.0f;
+    HICON custom_icon = nullptr;
 
     /* Unified Direct2D DC render target */
     ID2D1DCRenderTarget* rt = nullptr;
@@ -246,7 +248,7 @@ struct SkimWinWindow {
         BLENDFUNCTION blend = {};
         blend.BlendOp = AC_SRC_OVER;
         blend.BlendFlags = 0;
-        blend.SourceConstantAlpha = 255;
+        blend.SourceConstantAlpha = static_cast<BYTE>(std::lround(clamp01(opacity) * 255.0f));
         blend.AlphaFormat = AC_SRC_ALPHA;
 
         HDC screen_dc = GetDC(nullptr);
@@ -1114,6 +1116,10 @@ void skim_os_window_destroy(SkimWindow win) {
     if (hwnd && IsWindow(hwnd)) {
         DestroyWindow(hwnd);
     }
+    if (w->custom_icon) {
+        DestroyIcon(w->custom_icon);
+        w->custom_icon = nullptr;
+    }
     w->close_text_edit(false);
     w->reset_render_target();
     w->release_dib();
@@ -1268,6 +1274,91 @@ void skim_os_window_redraw_rect(SkimWindow win, SkimRect rect) {
         };
         InvalidateRect(w->hwnd, &rc, FALSE);
     }
+}
+
+void skim_os_window_set_opacity(SkimWindow win, float alpha) {
+    auto* w = skim_win::as_win(win);
+    if (!w || !w->hwnd) return;
+    float a = std::isnan(alpha) ? 1.0f : skim_win::clamp01(alpha);
+    w->opacity = a;
+    if (w->is_transparent()) {
+        w->queue_layered_paint({0, 0, 0, 0}, true);
+        return;
+    }
+    LONG_PTR ex = GetWindowLongPtrW(w->hwnd, GWL_EXSTYLE);
+    if (a < 1.0f && (ex & WS_EX_LAYERED) == 0) {
+        SetWindowLongPtrW(w->hwnd, GWL_EXSTYLE, ex | WS_EX_LAYERED);
+        ex |= WS_EX_LAYERED;
+    }
+    if ((ex & WS_EX_LAYERED) != 0) {
+        SetLayeredWindowAttributes(w->hwnd, 0, static_cast<BYTE>(std::lround(a * 255.0f)), LWA_ALPHA);
+    }
+}
+
+void skim_os_window_set_icon(SkimWindow win, uint32_t width, uint32_t height, const uint8_t* rgba) {
+    auto* w = skim_win::as_win(win);
+    if (!w || !w->hwnd || width == 0 || height == 0 || width > 16384 || height > 16384 || !rgba) return;
+
+    BITMAPINFO bmi = {};
+    bmi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+    bmi.bmiHeader.biWidth = static_cast<LONG>(width);
+    bmi.bmiHeader.biHeight = -static_cast<LONG>(height); /* top-down */
+    bmi.bmiHeader.biPlanes = 1;
+    bmi.bmiHeader.biBitCount = 32;
+    bmi.bmiHeader.biCompression = BI_RGB;
+
+    void* bits = nullptr;
+    HDC screen_dc = GetDC(nullptr);
+    HBITMAP color_bmp = CreateDIBSection(screen_dc, &bmi, DIB_RGB_COLORS, &bits, nullptr, 0);
+    ReleaseDC(nullptr, screen_dc);
+    if (!color_bmp || !bits) {
+        if (color_bmp) DeleteObject(color_bmp);
+        return;
+    }
+
+    size_t px_count = static_cast<size_t>(width) * static_cast<size_t>(height);
+    uint8_t* dst = static_cast<uint8_t*>(bits);
+    for (size_t i = 0; i < px_count; ++i) {
+        dst[i * 4 + 0] = rgba[i * 4 + 2];
+        dst[i * 4 + 1] = rgba[i * 4 + 1];
+        dst[i * 4 + 2] = rgba[i * 4 + 0];
+        dst[i * 4 + 3] = rgba[i * 4 + 3];
+    }
+
+    size_t mask_stride = ((static_cast<size_t>(width) + 15u) / 16u) * 2u;
+    std::vector<uint8_t> mask_bits(mask_stride * static_cast<size_t>(height), 0);
+    HBITMAP mask_bmp = CreateBitmap(
+        static_cast<int>(width),
+        static_cast<int>(height),
+        1,
+        1,
+        mask_bits.data());
+    ICONINFO ii = {};
+    ii.fIcon = TRUE;
+    ii.hbmMask = mask_bmp;
+    ii.hbmColor = color_bmp;
+    HICON icon = CreateIconIndirect(&ii);
+    if (mask_bmp) DeleteObject(mask_bmp);
+    DeleteObject(color_bmp);
+
+    if (icon) {
+        SendMessageW(w->hwnd, WM_SETICON, ICON_BIG, reinterpret_cast<LPARAM>(icon));
+        SendMessageW(w->hwnd, WM_SETICON, ICON_SMALL, reinterpret_cast<LPARAM>(icon));
+        if (w->custom_icon) {
+            DestroyIcon(w->custom_icon);
+        }
+        w->custom_icon = icon;
+    }
+}
+
+void skim_os_window_focus(SkimWindow win) {
+    auto* w = skim_win::as_win(win);
+    if (!w || !w->hwnd) return;
+    if (IsIconic(w->hwnd)) {
+        ShowWindow(w->hwnd, SW_RESTORE);
+    }
+    SetForegroundWindow(w->hwnd);
+    SetFocus(w->hwnd);
 }
 
 void skim_os_window_set_cursor(SkimWindow win, uint8_t shape) {

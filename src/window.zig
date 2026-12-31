@@ -107,6 +107,23 @@ pub const Window = struct {
         platform.backend.windowRedrawRect(self.os_win, r);
     }
 
+    pub fn setOpacity(self: *Self, alpha: f32) void {
+        const clamped: f32 = if (std.math.isNan(alpha)) 1.0 else std.math.clamp(alpha, 0.0, 1.0);
+        platform.backend.windowSetOpacity(self.os_win, clamped);
+    }
+
+    pub fn setIcon(self: *Self, rgba: []const u8, width: u32, height: u32) void {
+        if (width == 0 or height == 0) return;
+        const pixels = std.math.mul(usize, width, height) catch return;
+        const needed = std.math.mul(usize, pixels, 4) catch return;
+        if (rgba.len < needed) return;
+        platform.backend.windowSetIcon(self.os_win, width, height, rgba.ptr);
+    }
+
+    pub fn focus(self: *Self) void {
+        platform.backend.windowFocus(self.os_win);
+    }
+
     pub fn setCursor(self: *Self, shape: types.CursorShape) void {
         platform.backend.windowSetCursor(self.os_win, @backingInt(shape));
     }

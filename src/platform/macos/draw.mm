@@ -37,6 +37,7 @@ static SkimGState skim_gstate_default(void) {
     s.textR = 0.0f;   s.textG = 0.0f;   s.textB = 0.0f;   s.textA = 1.0f;
     s.hAlign = SKIM_ALIGN_LEFT;
     s.vAlign = SKIM_ALIGN_TOP;
+    s.imageFilter = SKIM_IMAGE_FILTER_LINEAR;
     return s;
 }
 
@@ -75,6 +76,7 @@ void skim_draw_ctx_begin(SkimDrawContext* dc, CGContextRef cg, CGFloat width, CG
     CGContextSetLineCap(cg, kCGLineCapButt);
     CGContextSetLineJoin(cg, kCGLineJoinMiter);
     CGContextSetLineDash(cg, 0.0, NULL, 0);
+    CGContextSetInterpolationQuality(cg, kCGInterpolationHigh);
 }
 
 void skim_draw_ctx_end(SkimDrawContext* dc) {
@@ -481,6 +483,21 @@ void skim_os_draw_clip_rect(SkimDrawCtx dc, float x, float y, float w, float h) 
     CGContextClipToRect(c->cg, CGRectMake(x, y, w, h));
 }
 
+void skim_os_draw_clip_round_rect(SkimDrawCtx dc, float x, float y, float w, float h, float radius) {
+    SkimDrawContext* c = skim_draw_ctx_validate(dc);
+    if (!c) return;
+    if (w <= 0.0f || h <= 0.0f) {
+        CGContextClipToRect(c->cg, CGRectMake(x, y, 0.0, 0.0));
+        return;
+    }
+    CGPathRef path = skim_create_rounded_rect_path(x, y, w, h, radius);
+    if (!path) return;
+    CGContextBeginPath(c->cg);
+    CGContextAddPath(c->cg, path);
+    CGContextClip(c->cg);
+    CGPathRelease(path);
+}
+
 /* ---- Linear gradient ---- */
 
 void skim_os_draw_fill_linear_gradient(
@@ -536,6 +553,10 @@ void skim_os_draw_fill_linear_gradient(
 /* ---- Text ---- */
 
 void skim_os_draw_font(SkimDrawCtx dc, const char* family, float size) {
+    skim_os_draw_font_styled(dc, family, size, 0);
+}
+
+void skim_os_draw_font_styled(SkimDrawCtx dc, const char* family, float size, uint8_t style_flags) {
     SkimDrawContext* c = skim_draw_ctx_validate(dc);
     if (!c) return;
     SkimGState& s = skim_cur_state(c);
@@ -545,16 +566,31 @@ void skim_os_draw_font(SkimDrawCtx dc, const char* family, float size) {
     }
 
     float ptSize = size > 0.0f ? size : 13.0f;
+    CTFontRef base = NULL;
     if (family && family[0] != '\0') {
         CFStringRef fam = CFStringCreateWithCString(NULL, family, kCFStringEncodingUTF8);
         if (fam) {
-            s.font = CTFontCreateWithName(fam, ptSize, NULL);
+            base = CTFontCreateWithName(fam, ptSize, NULL);
             CFRelease(fam);
         }
     }
-    if (!s.font) {
-        s.font = CTFontCreateUIFontForLanguage(kCTFontUIFontSystem, ptSize, NULL);
+    if (!base) {
+        base = CTFontCreateUIFontForLanguage(kCTFontUIFontSystem, ptSize, NULL);
     }
+    if (base && style_flags != 0) {
+        CTFontSymbolicTraits traits = 0;
+        if (style_flags & SKIM_FONT_STYLE_BOLD) traits |= kCTFontTraitBold;
+        if (style_flags & SKIM_FONT_STYLE_ITALIC) traits |= kCTFontTraitItalic;
+        CTFontRef styled = CTFontCreateCopyWithSymbolicTraits(base, 0.0, NULL, traits, traits);
+        if (!styled && (traits & kCTFontTraitBold) && (traits & kCTFontTraitItalic)) {
+            styled = CTFontCreateCopyWithSymbolicTraits(base, 0.0, NULL, kCTFontTraitBold, kCTFontTraitBold);
+        }
+        if (styled) {
+            CFRelease(base);
+            base = styled;
+        }
+    }
+    s.font = base;
 }
 
 void skim_os_draw_text_color(SkimDrawCtx dc, float r, float g, float b, float a) {
@@ -643,6 +679,19 @@ SkimTextMetrics skim_os_draw_measure_text(SkimDrawCtx dc, const char* str) {
 }
 
 /* ---- Image ---- */
+
+void skim_os_draw_image_filter(SkimDrawCtx dc, uint8_t filter) {
+    SkimDrawContext* c = skim_draw_ctx_validate(dc);
+    if (!c) return;
+    uint8_t norm = (filter == SKIM_IMAGE_FILTER_NEAREST)
+        ? SKIM_IMAGE_FILTER_NEAREST
+        : SKIM_IMAGE_FILTER_LINEAR;
+    skim_cur_state(c).imageFilter = norm;
+    CGContextSetInterpolationQuality(
+        c->cg,
+        norm == SKIM_IMAGE_FILTER_NEAREST ? kCGInterpolationNone : kCGInterpolationHigh
+    );
+}
 
 void skim_os_draw_image(SkimDrawCtx dc, SkimImage img, float x, float y) {
     SkimDrawContext* c = skim_draw_ctx_validate(dc);

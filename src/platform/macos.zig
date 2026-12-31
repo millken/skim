@@ -56,6 +56,7 @@ extern "c" fn skim_os_app_quit() void;
 extern "c" fn skim_os_app_dpi_scale() f32;
 extern "c" fn skim_os_app_ui_scale() f32;
 extern "c" fn skim_os_app_preferred_language() [*:0]const u8;
+extern "c" fn skim_os_app_is_dark_mode() bool;
 extern "c" fn skim_os_dispatch_main(cb: DispatchFn, ctx: ?*anyopaque) void;
 
 extern "c" fn skim_os_timer_start(interval_ms: u32, cb: TimerFn, ctx: ?*anyopaque) OsTimer;
@@ -78,6 +79,9 @@ extern "c" fn skim_os_window_center(win: OsWindow) void;
 extern "c" fn skim_os_window_dpi_scale(win: OsWindow) f32;
 extern "c" fn skim_os_window_redraw(win: OsWindow) void;
 extern "c" fn skim_os_window_redraw_rect(win: OsWindow, rect: types.Rect) void;
+extern "c" fn skim_os_window_set_opacity(win: OsWindow, alpha: f32) void;
+extern "c" fn skim_os_window_set_icon(win: OsWindow, width: u32, height: u32, rgba: [*]const u8) void;
+extern "c" fn skim_os_window_focus(win: OsWindow) void;
 extern "c" fn skim_os_window_set_cursor(win: OsWindow, shape: u8) void;
 extern "c" fn skim_os_window_set_hit_regions(win: OsWindow, regions: ?[*]const types.Rect, count: i32) void;
 extern "c" fn skim_os_window_begin_text_edit(win: OsWindow, rect: types.Rect, text: [*:0]const u8) void;
@@ -130,12 +134,15 @@ extern "c" fn skim_os_draw_translate(dc: OsDrawCtx, tx: f32, ty: f32) void;
 extern "c" fn skim_os_draw_scale(dc: OsDrawCtx, sx: f32, sy: f32) void;
 extern "c" fn skim_os_draw_rotate(dc: OsDrawCtx, radians: f32) void;
 extern "c" fn skim_os_draw_clip_rect(dc: OsDrawCtx, x: f32, y: f32, w: f32, h: f32) void;
+extern "c" fn skim_os_draw_clip_round_rect(dc: OsDrawCtx, x: f32, y: f32, w: f32, h: f32, radius: f32) void;
 extern "c" fn skim_os_draw_fill_linear_gradient(dc: OsDrawCtx, x0: f32, y0: f32, x1: f32, y1: f32, comps: [*]const f32, stops: ?[*]const f32, n: u32) void;
 extern "c" fn skim_os_draw_font(dc: OsDrawCtx, family: [*:0]const u8, size: f32) void;
+extern "c" fn skim_os_draw_font_styled(dc: OsDrawCtx, family: [*:0]const u8, size: f32, style_flags: u8) void;
 extern "c" fn skim_os_draw_text_color(dc: OsDrawCtx, r: f32, g: f32, b: f32, a: f32) void;
 extern "c" fn skim_os_draw_text_align(dc: OsDrawCtx, h_align: u8, v_align: u8) void;
 extern "c" fn skim_os_draw_text(dc: OsDrawCtx, str: [*:0]const u8, x: f32, y: f32) void;
 extern "c" fn skim_os_draw_measure_text(dc: OsDrawCtx, str: [*:0]const u8) types.TextMetrics;
+extern "c" fn skim_os_draw_image_filter(dc: OsDrawCtx, filter: u8) void;
 extern "c" fn skim_os_draw_image(dc: OsDrawCtx, img: OsImage, x: f32, y: f32) void;
 extern "c" fn skim_os_draw_image_rect(dc: OsDrawCtx, img: OsImage, src: types.Rect, dst: types.Rect) void;
 
@@ -156,6 +163,9 @@ pub fn appUiScale() f32 {
 }
 pub fn appPreferredLanguage() [:0]const u8 {
     return std.mem.span(skim_os_app_preferred_language());
+}
+pub fn appIsDarkMode() bool {
+    return skim_os_app_is_dark_mode();
 }
 pub fn dispatchMain(cb: DispatchFn, ctx: ?*anyopaque) void {
     skim_os_dispatch_main(cb, ctx);
@@ -210,6 +220,15 @@ pub fn windowRedraw(win: OsWindow) void {
 }
 pub fn windowRedrawRect(win: OsWindow, rect: types.Rect) void {
     skim_os_window_redraw_rect(win, rect);
+}
+pub fn windowSetOpacity(win: OsWindow, alpha: f32) void {
+    skim_os_window_set_opacity(win, alpha);
+}
+pub fn windowSetIcon(win: OsWindow, width: u32, height: u32, rgba: [*]const u8) void {
+    skim_os_window_set_icon(win, width, height, rgba);
+}
+pub fn windowFocus(win: OsWindow) void {
+    skim_os_window_focus(win);
 }
 pub fn windowSetCursor(win: OsWindow, shape: u8) void {
     skim_os_window_set_cursor(win, shape);
@@ -343,11 +362,17 @@ pub fn drawRotate(dc: OsDrawCtx, radians: f32) void {
 pub fn drawClipRect(dc: OsDrawCtx, x: f32, y: f32, w: f32, h: f32) void {
     skim_os_draw_clip_rect(dc, x, y, w, h);
 }
+pub fn drawClipRoundRect(dc: OsDrawCtx, x: f32, y: f32, w: f32, h: f32, radius: f32) void {
+    skim_os_draw_clip_round_rect(dc, x, y, w, h, radius);
+}
 pub fn drawFillLinearGradient(dc: OsDrawCtx, x0: f32, y0: f32, x1: f32, y1: f32, comps: [*]const f32, stops: ?[*]const f32, n: u32) void {
     skim_os_draw_fill_linear_gradient(dc, x0, y0, x1, y1, comps, stops, n);
 }
 pub fn drawFont(dc: OsDrawCtx, family: [*:0]const u8, size: f32) void {
     skim_os_draw_font(dc, family, size);
+}
+pub fn drawFontStyled(dc: OsDrawCtx, family: [*:0]const u8, size: f32, style_flags: u8) void {
+    skim_os_draw_font_styled(dc, family, size, style_flags);
 }
 pub fn drawTextColor(dc: OsDrawCtx, r: f32, g: f32, b: f32, a: f32) void {
     skim_os_draw_text_color(dc, r, g, b, a);
@@ -360,6 +385,9 @@ pub fn drawText(dc: OsDrawCtx, str: [*:0]const u8, x: f32, y: f32) void {
 }
 pub fn drawMeasureText(dc: OsDrawCtx, str: [*:0]const u8) types.TextMetrics {
     return skim_os_draw_measure_text(dc, str);
+}
+pub fn drawImageFilter(dc: OsDrawCtx, filter: u8) void {
+    skim_os_draw_image_filter(dc, filter);
 }
 pub fn drawImage(dc: OsDrawCtx, img: OsImage, x: f32, y: f32) void {
     skim_os_draw_image(dc, img, x, y);

@@ -146,6 +146,16 @@ enum {
     SKIM_MOD_COMMAND = 1u << 3,
 };
 
+enum {
+    SKIM_IMAGE_FILTER_LINEAR  = 0,
+    SKIM_IMAGE_FILTER_NEAREST = 1,
+};
+
+enum {
+    SKIM_FONT_STYLE_BOLD   = 1u << 0,
+    SKIM_FONT_STYLE_ITALIC = 1u << 1,
+};
+
 /* ============================================================================
  * Callback signatures
  * ========================================================================= */
@@ -216,6 +226,7 @@ void skim_os_app_quit(void);
 float skim_os_app_dpi_scale(void);
 float skim_os_app_ui_scale(void);
 const char* skim_os_app_preferred_language(void);
+bool skim_os_app_is_dark_mode(void);
 void skim_os_dispatch_main(SkimDispatchFn cb, void* ctx);
 
 SkimTimer skim_os_timer_start(uint32_t interval_ms, SkimTimerFn cb, void* ctx);
@@ -248,6 +259,9 @@ void skim_os_window_center(SkimWindow win);
 float skim_os_window_dpi_scale(SkimWindow win);
 void skim_os_window_redraw(SkimWindow win);
 void skim_os_window_redraw_rect(SkimWindow win, SkimRect rect);
+void skim_os_window_set_opacity(SkimWindow win, float alpha);
+void skim_os_window_set_icon(SkimWindow win, uint32_t width, uint32_t height, const uint8_t* rgba);
+void skim_os_window_focus(SkimWindow win);
 void skim_os_window_set_cursor(SkimWindow win, uint8_t shape);
 
 /**
@@ -347,6 +361,7 @@ void skim_os_draw_translate(SkimDrawCtx dc, float tx, float ty);
 void skim_os_draw_scale(SkimDrawCtx dc, float sx, float sy);
 void skim_os_draw_rotate(SkimDrawCtx dc, float radians);
 void skim_os_draw_clip_rect(SkimDrawCtx dc, float x, float y, float w, float h);
+void skim_os_draw_clip_round_rect(SkimDrawCtx dc, float x, float y, float w, float h, float radius);
 
 /* Linear gradient (up to 16 stops; comps = n * 4 RGBA floats, stops may be NULL) */
 void skim_os_draw_fill_linear_gradient(
@@ -362,12 +377,14 @@ void skim_os_draw_fill_linear_gradient(
 
 /* Text */
 void skim_os_draw_font(SkimDrawCtx dc, const char* family, float size);
+void skim_os_draw_font_styled(SkimDrawCtx dc, const char* family, float size, uint8_t style_flags);
 void skim_os_draw_text_color(SkimDrawCtx dc, float r, float g, float b, float a);
 void skim_os_draw_text_align(SkimDrawCtx dc, uint8_t h_align, uint8_t v_align);
 void skim_os_draw_text(SkimDrawCtx dc, const char* str, float x, float y);
 SkimTextMetrics skim_os_draw_measure_text(SkimDrawCtx dc, const char* str);
 
 /* Image */
+void skim_os_draw_image_filter(SkimDrawCtx dc, uint8_t filter);
 void skim_os_draw_image(SkimDrawCtx dc, SkimImage img, float x, float y);
 void skim_os_draw_image_rect(SkimDrawCtx dc, SkimImage img, SkimRect src, SkimRect dst);
 

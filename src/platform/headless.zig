@@ -57,7 +57,7 @@ pub const max_dispatch = 64;
 pub const max_screens = 8;
 pub const max_images = 64;
 pub const max_hit_regions = 64;
-pub const max_draw_ops = 256;
+pub const max_draw_ops = 1024;
 pub const max_title = 256;
 pub const max_text = 256;
 
@@ -100,11 +100,13 @@ pub const DrawOpKind = enum {
     scale,
     rotate,
     clip_rect,
+    clip_round_rect,
     fill_linear_gradient,
     font,
     text_color,
     text_align,
     text,
+    image_filter,
     image,
     image_rect,
 };
@@ -123,6 +125,8 @@ pub const DrawOp = struct {
     image: OsImage = null,
     h_align: u8 = 0,
     v_align: u8 = 0,
+    font_style: u8 = 0,
+    image_filter: u8 = 0,
     stops_count: u8 = 0,
     text_buf: [max_text]u8 = @splat(0),
     text_len: u16 = 0,
@@ -134,6 +138,8 @@ pub const DrawOp = struct {
 
 const DrawStateSnapshot = struct {
     font_size: f32,
+    font_style: types.FontStyle,
+    image_filter: types.ImageFilter,
     line_cap: types.LineCap,
     line_join: types.LineJoin,
     dash_len: u8,
@@ -150,6 +156,11 @@ const MockWindow = struct {
     title_buf: [max_title]u8 = @splat(0),
     title_len: usize = 0,
     dpi_scale: f32 = 2.0,
+    opacity: f32 = 1.0,
+    focused: bool = false,
+    icon_width: u32 = 0,
+    icon_height: u32 = 0,
+    icon_set_count: u32 = 0,
     cursor: types.CursorShape = .arrow,
     cbs: WindowCallbacks = .{},
 
@@ -159,6 +170,8 @@ const MockWindow = struct {
     in_draw: bool = false,
 
     font_size: f32 = 13.0,
+    font_style: types.FontStyle = .{},
+    image_filter: types.ImageFilter = .linear,
     line_cap: types.LineCap = .butt,
     line_join: types.LineJoin = .miter,
     dash_len: u8 = 0,
@@ -224,6 +237,7 @@ var g_app_running: bool = false;
 var g_app_quit: bool = false;
 var g_app_dpi: f32 = 2.0;
 var g_ui_scale: f32 = 1.0;
+var g_dark_mode: bool = false;
 var g_now_ms: u64 = 0;
 var g_caps: types.PlatformCapabilities = .{
     .per_pixel_alpha_supported = true,
@@ -332,6 +346,7 @@ pub fn reset() void {
     g_app_quit = false;
     g_app_dpi = 2.0;
     g_ui_scale = 1.0;
+    g_dark_mode = false;
     g_now_ms = 0;
     g_caps = .{
         .per_pixel_alpha_supported = true,
@@ -438,6 +453,8 @@ pub fn pumpDraw(win: OsWindow) void {
     w.current_dirty_rect = dirty;
     w.ops_count = 0;
     w.font_size = 13.0;
+    w.font_style = .{};
+    w.image_filter = .linear;
     w.line_cap = .butt;
     w.line_join = .miter;
     w.dash_len = 0;
@@ -471,6 +488,21 @@ pub fn clearRecordedOps(win: OsWindow) void {
 pub fn lastCursor(win: OsWindow) types.CursorShape {
     const w = winPtr(win) orelse return .arrow;
     return w.cursor;
+}
+
+pub fn lastOpacity(win: OsWindow) f32 {
+    const w = winPtr(win) orelse return 1.0;
+    return w.opacity;
+}
+
+pub fn isFocused(win: OsWindow) bool {
+    const w = winPtr(win) orelse return false;
+    return w.focused;
+}
+
+pub fn lastIconSize(win: OsWindow) struct { w: u32, h: u32 } {
+    const w = winPtr(win) orelse return .{ .w = 0, .h = 0 };
+    return .{ .w = w.icon_width, .h = w.icon_height };
 }
 
 pub fn isTextEditActive(win: OsWindow) bool {
@@ -612,6 +644,12 @@ pub fn simulateKeyUp(win: OsWindow, key: types.Key, mods: types.Modifiers, text_
 
 pub fn simulateFocus(win: OsWindow, has_focus: bool) void {
     const w = winPtr(win) orelse return;
+    if (has_focus) {
+        for (&g_windows) |*other| {
+            if (other.in_use and other != w) other.focused = false;
+        }
+    }
+    w.focused = has_focus;
     if (w.cbs.on_focus) |cb| cb(w.cbs.ctx, has_focus);
 }
 
@@ -631,7 +669,23 @@ pub fn simulateMove(win: OsWindow, x: f32, y: f32) void {
 
 pub fn simulateClose(win: OsWindow) bool {
     const w = winPtr(win) orelse return true;
-    if (w.cbs.on_close) |cb| return cb(w.cbs.ctx);
+    if (w.cbs.on_close) |cb| {
+        if (!cb(w.cbs.ctx)) return false;
+    }
+    w.visible = false;
+    if (!g_app_accessory) {
+        var any_visible = false;
+        for (&g_windows) |*other| {
+            if (other.in_use and other.visible) {
+                any_visible = true;
+                break;
+            }
+        }
+        if (!any_visible) {
+            g_app_running = false;
+            g_app_quit = true;
+        }
+    }
     return true;
 }
 
@@ -686,6 +740,14 @@ pub fn appUiScale() f32 {
 
 pub fn appPreferredLanguage() [:0]const u8 {
     return "en-US";
+}
+
+pub fn setDarkMode(dark: bool) void {
+    g_dark_mode = dark;
+}
+
+pub fn appIsDarkMode() bool {
+    return g_dark_mode;
 }
 
 pub fn dispatchMain(cb: DispatchFn, ctx: ?*anyopaque) void {
@@ -830,6 +892,34 @@ pub fn windowRedrawRect(win: OsWindow, rect: types.Rect) void {
     }
 }
 
+pub fn windowSetOpacity(win: OsWindow, alpha: f32) void {
+    const w = winPtr(win) orelse return;
+    w.opacity = if (std.math.isNan(alpha)) 1.0 else std.math.clamp(alpha, 0.0, 1.0);
+}
+
+pub fn windowSetIcon(win: OsWindow, width: u32, height: u32, rgba: [*]const u8) void {
+    _ = rgba;
+    const w = winPtr(win) orelse return;
+    if (width == 0 or height == 0) return;
+    w.icon_width = width;
+    w.icon_height = height;
+    w.icon_set_count += 1;
+}
+
+pub fn windowFocus(win: OsWindow) void {
+    const w = winPtr(win) orelse return;
+    for (&g_windows) |*other| {
+        if (other.in_use and other != w and other.focused) {
+            other.focused = false;
+            if (other.cbs.on_focus) |cb| cb(other.cbs.ctx, false);
+        }
+    }
+    if (!w.focused) {
+        w.focused = true;
+        if (w.cbs.on_focus) |cb| cb(w.cbs.ctx, true);
+    }
+}
+
 pub fn windowSetCursor(win: OsWindow, shape: u8) void {
     const w = winPtr(win) orelse return;
     if (shape <= @backingInt(types.CursorShape.ibeam)) {
@@ -956,6 +1046,9 @@ pub fn surfaceBeginDraw(surface: OsSurface) OsDrawCtx {
     if (!surf.in_use) return null;
     surf.dc_win.in_draw = true;
     surf.dc_win.ops_count = 0;
+    surf.dc_win.font_size = 13.0;
+    surf.dc_win.font_style = .{};
+    surf.dc_win.image_filter = .linear;
     surf.dc_win.state_depth = 0;
     surf.dc_win.current_dirty_rect = .{ .x = 0, .y = 0, .w = @floatFromInt(surf.logical_w), .h = @floatFromInt(surf.logical_h) };
     surf.tx = 0;
@@ -1211,6 +1304,8 @@ pub fn drawSave(dc: OsDrawCtx) void {
     if (win.state_depth < win.state_stack.len) {
         win.state_stack[win.state_depth] = .{
             .font_size = win.font_size,
+            .font_style = win.font_style,
+            .image_filter = win.image_filter,
             .line_cap = win.line_cap,
             .line_join = win.line_join,
             .dash_len = win.dash_len,
@@ -1229,6 +1324,8 @@ pub fn drawRestore(dc: OsDrawCtx) void {
         if (win.state_depth < win.state_stack.len) {
             const snap = win.state_stack[win.state_depth];
             win.font_size = snap.font_size;
+            win.font_style = snap.font_style;
+            win.image_filter = snap.image_filter;
             win.line_cap = snap.line_cap;
             win.line_join = snap.line_join;
             win.dash_len = snap.dash_len;
@@ -1263,6 +1360,11 @@ pub fn drawClipRect(dc: OsDrawCtx, x: f32, y: f32, w: f32, h: f32) void {
     pushOp(win, .{ .kind = .clip_rect, .rect = .{ .x = x, .y = y, .w = w, .h = h } });
 }
 
+pub fn drawClipRoundRect(dc: OsDrawCtx, x: f32, y: f32, w: f32, h: f32, radius: f32) void {
+    const win = drawWin(dc) orelse return;
+    pushOp(win, .{ .kind = .clip_round_rect, .rect = .{ .x = x, .y = y, .w = w, .h = h }, .a = radius });
+}
+
 pub fn drawFillLinearGradient(
     dc: OsDrawCtx,
     x0: f32,
@@ -1287,9 +1389,14 @@ pub fn drawFillLinearGradient(
 }
 
 pub fn drawFont(dc: OsDrawCtx, family: [*:0]const u8, size: f32) void {
+    drawFontStyled(dc, family, size, 0);
+}
+
+pub fn drawFontStyled(dc: OsDrawCtx, family: [*:0]const u8, size: f32, style_flags: u8) void {
     const win = drawWin(dc) orelse return;
     win.font_size = if (size > 0) size else 13.0;
-    var op: DrawOp = .{ .kind = .font, .a = win.font_size };
+    win.font_style = @fromBackingInt(style_flags);
+    var op: DrawOp = .{ .kind = .font, .a = win.font_size, .font_style = style_flags };
     op.text_len = @intCast(copyCString(&op.text_buf, family));
     pushOp(win, op);
 }
@@ -1321,6 +1428,12 @@ pub fn drawMeasureText(dc: OsDrawCtx, str: [*:0]const u8) types.TextMetrics {
         .ascent = font_size * 0.8,
         .descent = font_size * 0.2,
     };
+}
+
+pub fn drawImageFilter(dc: OsDrawCtx, filter: u8) void {
+    const win = drawWin(dc) orelse return;
+    win.image_filter = if (filter == @backingInt(types.ImageFilter.nearest)) .nearest else .linear;
+    pushOp(win, .{ .kind = .image_filter, .image_filter = @backingInt(win.image_filter) });
 }
 
 pub fn drawImage(dc: OsDrawCtx, img: OsImage, x: f32, y: f32) void {

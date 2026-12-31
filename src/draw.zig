@@ -177,6 +177,10 @@ pub const DrawContext = opaque {
         platform.backend.drawClipRect(self.h(), x, y, w, height);
     }
 
+    pub fn clipRoundRect(self: *DrawContext, x: f32, y: f32, w: f32, height: f32, radius: f32) void {
+        platform.backend.drawClipRoundRect(self.h(), x, y, w, height, radius);
+    }
+
     // ---- Gradient ----
     pub fn fillLinearGradient(
         self: *DrawContext,
@@ -206,6 +210,10 @@ pub const DrawContext = opaque {
         platform.backend.drawFont(self.h(), family.ptr, size);
     }
 
+    pub fn fontStyled(self: *DrawContext, family: [:0]const u8, size: f32, style: types.FontStyle) void {
+        platform.backend.drawFontStyled(self.h(), family.ptr, size, @backingInt(style));
+    }
+
     pub fn textColor(self: *DrawContext, color: types.Color) void {
         platform.backend.drawTextColor(self.h(), color.r, color.g, color.b, color.a);
     }
@@ -223,6 +231,10 @@ pub const DrawContext = opaque {
     }
 
     // ---- Image ----
+    pub fn imageFilter(self: *DrawContext, filter: types.ImageFilter) void {
+        platform.backend.drawImageFilter(self.h(), @backingInt(filter));
+    }
+
     pub fn drawImage(self: *DrawContext, img: *const Image, x: f32, y: f32) void {
         platform.backend.drawImage(self.h(), img.os_image, x, y);
     }

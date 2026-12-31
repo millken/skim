@@ -813,3 +813,196 @@ test "E2E: offscreen Surface supports HiDPI draw, image blit, and RGBA readback"
     }
     try std.testing.expect(saw_stroke);
 }
+
+test "E2E: max_draw_ops is 1024 and records > 256 ops without truncation" {
+    headless.reset();
+    defer headless.reset();
+
+    try std.testing.expectEqual(@as(usize, 1024), headless.max_draw_ops);
+
+    const State = struct {
+        pub fn onDraw(_: *@This(), _: *skim.Window, g: *skim.DrawContext) void {
+            for (0..400) |i| {
+                const x: f32 = @floatFromInt(i);
+                g.fillRect(x, 0, 1, 1);
+            }
+        }
+    };
+
+    var st: State = .{};
+    const win = try skim.Window.create(std.testing.allocator, .{
+        .title = "ops-cap-test",
+        .frame = .{ .x = 0, .y = 0, .w = 400, .h = 100 },
+    }, &st);
+    defer win.destroy();
+
+    headless.pumpDraw(win.os_win);
+    const ops = headless.recordedOps(win.os_win);
+    try std.testing.expectEqual(@as(usize, 400), ops.len);
+    try std.testing.expectApproxEqAbs(@as(f32, 399.0), ops[399].rect.x, 0.001);
+}
+
+test "E2E: simulateClose mirrors real accessory vs non-accessory quit lifecycle" {
+    headless.reset();
+    defer headless.reset();
+
+    const Empty = struct {};
+    var e: Empty = .{};
+
+    // Non-accessory: closing 1 of 2 visible windows does NOT quit; closing the last one quits.
+    skim.App.init(.{ .accessory = false });
+    const w1 = try skim.Window.create(std.testing.allocator, .{ .title = "w1", .width = 100, .height = 100 }, &e);
+    defer w1.destroy();
+    const w2 = try skim.Window.create(std.testing.allocator, .{ .title = "w2", .width = 100, .height = 100 }, &e);
+    defer w2.destroy();
+    w1.show();
+    w2.show();
+
+    try std.testing.expect(headless.simulateClose(w1.os_win));
+    try std.testing.expect(!headless.isVisible(w1.os_win));
+    try std.testing.expect(!headless.wasAppQuit());
+
+    try std.testing.expect(headless.simulateClose(w2.os_win));
+    try std.testing.expect(!headless.isVisible(w2.os_win));
+    try std.testing.expect(headless.wasAppQuit());
+
+    // Accessory: closing the last visible window does NOT quit.
+    headless.reset();
+    skim.App.init(.{ .accessory = true });
+    const w3 = try skim.Window.create(std.testing.allocator, .{ .title = "w3", .width = 100, .height = 100 }, &e);
+    defer w3.destroy();
+    w3.show();
+
+    try std.testing.expect(headless.simulateClose(w3.os_win));
+    try std.testing.expect(!headless.isVisible(w3.os_win));
+    try std.testing.expect(!headless.wasAppQuit());
+}
+
+test "E2E: window setOpacity, setIcon, focus, and App.isDarkMode" {
+    headless.reset();
+    defer headless.reset();
+
+    const FocusState = struct {
+        events: u32 = 0,
+        last_focus: bool = false,
+
+        pub fn onFocus(self: *@This(), _: *skim.Window, has_focus: bool) void {
+            self.events += 1;
+            self.last_focus = has_focus;
+        }
+    };
+
+    var st_a: FocusState = .{};
+    var st_b: FocusState = .{};
+
+    const win_a = try skim.Window.create(std.testing.allocator, .{ .title = "a", .width = 120, .height = 80 }, &st_a);
+    defer win_a.destroy();
+    const win_b = try skim.Window.create(std.testing.allocator, .{ .title = "b", .width = 120, .height = 80 }, &st_b);
+    defer win_b.destroy();
+
+    // Opacity clamping
+    try std.testing.expectApproxEqAbs(@as(f32, 1.0), headless.lastOpacity(win_a.os_win), 0.001);
+    win_a.setOpacity(0.5);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.5), headless.lastOpacity(win_a.os_win), 0.001);
+    win_a.setOpacity(-2.0);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.0), headless.lastOpacity(win_a.os_win), 0.001);
+    win_a.setOpacity(5.0);
+    try std.testing.expectApproxEqAbs(@as(f32, 1.0), headless.lastOpacity(win_a.os_win), 0.001);
+    win_a.setOpacity(0.25);
+    win_a.setOpacity(std.math.nan(f32));
+    try std.testing.expectApproxEqAbs(@as(f32, 1.0), headless.lastOpacity(win_a.os_win), 0.001);
+
+    // Icon valid & undersized no-op
+    const icon_rgba: [4 * 4 * 4]u8 = @splat(255);
+    win_a.setIcon(&icon_rgba, 4, 4);
+    try std.testing.expectEqual(@as(u32, 4), headless.lastIconSize(win_a.os_win).w);
+    try std.testing.expectEqual(@as(u32, 4), headless.lastIconSize(win_a.os_win).h);
+    win_a.setIcon(icon_rgba[0..8], 4, 4);
+    try std.testing.expectEqual(@as(u32, 4), headless.lastIconSize(win_a.os_win).w);
+    try std.testing.expectEqual(@as(u32, 4), headless.lastIconSize(win_a.os_win).h);
+
+    // Focus switching fires onFocus(false) on previous and onFocus(true) on target
+    win_a.focus();
+    try std.testing.expect(headless.isFocused(win_a.os_win));
+    try std.testing.expect(!headless.isFocused(win_b.os_win));
+    try std.testing.expectEqual(@as(u32, 1), st_a.events);
+    try std.testing.expect(st_a.last_focus);
+
+    win_b.focus();
+    try std.testing.expect(!headless.isFocused(win_a.os_win));
+    try std.testing.expect(headless.isFocused(win_b.os_win));
+    try std.testing.expectEqual(@as(u32, 2), st_a.events);
+    try std.testing.expect(!st_a.last_focus);
+    try std.testing.expectEqual(@as(u32, 1), st_b.events);
+    try std.testing.expect(st_b.last_focus);
+
+    // simulateFocus stays in sync with isFocused
+    headless.simulateFocus(win_b.os_win, false);
+    try std.testing.expect(!headless.isFocused(win_b.os_win));
+    try std.testing.expectEqual(@as(u32, 2), st_b.events);
+    try std.testing.expect(!st_b.last_focus);
+    win_b.focus();
+    try std.testing.expect(headless.isFocused(win_b.os_win));
+    try std.testing.expectEqual(@as(u32, 3), st_b.events);
+    try std.testing.expect(st_b.last_focus);
+
+    // Dark mode
+    try std.testing.expect(!skim.App.isDarkMode());
+    headless.setDarkMode(true);
+    try std.testing.expect(skim.App.isDarkMode());
+}
+
+test "E2E: imageFilter, clipRoundRect, and fontStyled ops and save/restore" {
+    headless.reset();
+    defer headless.reset();
+
+    const State = struct {
+        pub fn onDraw(_: *@This(), _: *skim.Window, g: *skim.DrawContext) void {
+            g.save();
+            g.imageFilter(.nearest);
+            g.clipRoundRect(10, 12, 80, 60, 8);
+            g.fontStyled("sans-serif", 18.0, .{ .bold = true, .italic = true });
+            g.restore();
+            g.font("sans-serif", 14.0);
+        }
+    };
+
+    var st: State = .{};
+    const win = try skim.Window.create(std.testing.allocator, .{
+        .title = "draw-ext-test",
+        .frame = .{ .x = 0, .y = 0, .w = 200, .h = 150 },
+    }, &st);
+    defer win.destroy();
+
+    headless.pumpDraw(win.os_win);
+    const ops = headless.recordedOps(win.os_win);
+    var saw_filter = false;
+    var saw_clip_rr = false;
+    var saw_font_styled = false;
+    var saw_font_reset = false;
+    for (ops) |op| {
+        switch (op.kind) {
+            .image_filter => {
+                saw_filter = true;
+                try std.testing.expectEqual(@backingInt(skim.ImageFilter.nearest), op.image_filter);
+            },
+            .clip_round_rect => {
+                saw_clip_rr = true;
+                try std.testing.expectEqual(skim.Rect{ .x = 10, .y = 12, .w = 80, .h = 60 }, op.rect);
+                try std.testing.expectApproxEqAbs(@as(f32, 8.0), op.a, 0.001);
+            },
+            .font => {
+                if (op.font_style == @backingInt(skim.FontStyle{ .bold = true, .italic = true })) {
+                    saw_font_styled = true;
+                } else if (op.font_style == 0 and op.a == 14.0) {
+                    saw_font_reset = true;
+                }
+            },
+            else => {},
+        }
+    }
+    try std.testing.expect(saw_filter);
+    try std.testing.expect(saw_clip_rr);
+    try std.testing.expect(saw_font_styled);
+    try std.testing.expect(saw_font_reset);
+}

@@ -127,6 +127,33 @@ float skim_os_app_ui_scale(void) {
     return skim_lin_query_ui_scale();
 }
 
+static bool str_contains_dark_ci(const char* s) {
+    if (!s) return false;
+    for (const char* p = s; p[0] && p[1] && p[2] && p[3]; ++p) {
+        char c0 = (p[0] >= 'A' && p[0] <= 'Z') ? (char)(p[0] + 32) : p[0];
+        char c1 = (p[1] >= 'A' && p[1] <= 'Z') ? (char)(p[1] + 32) : p[1];
+        char c2 = (p[2] >= 'A' && p[2] <= 'Z') ? (char)(p[2] + 32) : p[2];
+        char c3 = (p[3] >= 'A' && p[3] <= 'Z') ? (char)(p[3] + 32) : p[3];
+        if (c0 == 'd' && c1 == 'a' && c2 == 'r' && c3 == 'k') return true;
+    }
+    return false;
+}
+
+bool skim_os_app_is_dark_mode(void) {
+    GtkSettings* settings = gtk_settings_get_default();
+    if (settings) {
+        gboolean prefer_dark = FALSE;
+        g_object_get(settings, "gtk-application-prefer-dark-theme", &prefer_dark, NULL);
+        if (prefer_dark) return true;
+        gchar* theme = NULL;
+        g_object_get(settings, "gtk-theme-name", &theme, NULL);
+        bool dark = str_contains_dark_ci(theme);
+        g_free(theme);
+        if (dark) return true;
+    }
+    return str_contains_dark_ci(getenv("GTK_THEME"));
+}
+
 const char* skim_os_app_preferred_language(void) {
     static _Thread_local char buf[64];
     buf[0] = '\0';

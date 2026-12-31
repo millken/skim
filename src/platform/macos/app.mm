@@ -192,6 +192,22 @@ float skim_os_app_ui_scale(void) {
     return 1.0f;
 }
 
+bool skim_os_app_is_dark_mode(void) {
+    @autoreleasepool {
+        if (@available(macOS 10.14, *)) {
+            NSAppearance* app = [NSApp effectiveAppearance];
+            if (app) {
+                NSAppearanceName match = [app bestMatchFromAppearancesWithNames:@[
+                    NSAppearanceNameAqua,
+                    NSAppearanceNameDarkAqua
+                ]];
+                return [match isEqualToString:NSAppearanceNameDarkAqua];
+            }
+        }
+        return false;
+    }
+}
+
 const char* skim_os_app_preferred_language(void) {
     thread_local char buf[64];
     buf[0] = '\0';
