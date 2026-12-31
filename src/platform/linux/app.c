@@ -46,8 +46,14 @@ SkimCapabilities skim_lin_query_capabilities(GdkDisplay* display, GdkScreen* scr
     return caps;
 }
 
+static bool s_is_accessory = false;
+
+bool skim_lin_is_accessory(void) {
+    return s_is_accessory;
+}
+
 void skim_os_app_init(bool accessory) {
-    (void)accessory;
+    s_is_accessory = accessory;
     s_gtk_ready = gtk_init_check(NULL, NULL) ? true : false;
     if (s_gtk_ready) {
         s_dpi_scale = skim_lin_query_default_dpi();

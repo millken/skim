@@ -24,6 +24,8 @@ pub const CloseFn = ?*const fn (?*anyopaque) callconv(.c) bool;
 pub const EditCommitFn = ?*const fn (?*anyopaque, ?[*:0]const u8) callconv(.c) void;
 pub const HitTestFn = ?*const fn (?*anyopaque, f32, f32) callconv(.c) bool;
 pub const DpiChangeFn = ?*const fn (?*anyopaque, f32) callconv(.c) void;
+pub const TextInputFn = ?*const fn (?*anyopaque, ?[*:0]const u8) callconv(.c) void;
+pub const ImePreeditFn = ?*const fn (?*anyopaque, ?[*:0]const u8, u32) callconv(.c) void;
 
 pub const WindowCallbacks = extern struct {
     ctx: ?*anyopaque = null,
@@ -44,6 +46,8 @@ pub const WindowCallbacks = extern struct {
     on_edit_commit: EditCommitFn = null,
     hit_test: HitTestFn = null,
     on_dpi_change: DpiChangeFn = null,
+    on_text_input: TextInputFn = null,
+    on_ime_preedit: ImePreeditFn = null,
 };
 
 extern "c" fn skim_os_app_init(accessory: bool) void;
@@ -78,6 +82,9 @@ extern "c" fn skim_os_window_set_cursor(win: OsWindow, shape: u8) void;
 extern "c" fn skim_os_window_set_hit_regions(win: OsWindow, regions: ?[*]const types.Rect, count: i32) void;
 extern "c" fn skim_os_window_begin_text_edit(win: OsWindow, rect: types.Rect, text: [*:0]const u8) void;
 extern "c" fn skim_os_window_end_text_edit(win: OsWindow) void;
+extern "c" fn skim_os_window_begin_ime(win: OsWindow, rect: types.Rect) void;
+extern "c" fn skim_os_window_set_ime_rect(win: OsWindow, rect: types.Rect) void;
+extern "c" fn skim_os_window_end_ime(win: OsWindow) void;
 extern "c" fn skim_os_window_capabilities(win: OsWindow) types.PlatformCapabilities;
 
 extern "c" fn skim_os_image_from_rgba(width: u32, height: u32, stride: u32, rgba: [*]const u8) OsImage;
@@ -215,6 +222,15 @@ pub fn windowBeginTextEdit(win: OsWindow, rect: types.Rect, text: [*:0]const u8)
 }
 pub fn windowEndTextEdit(win: OsWindow) void {
     skim_os_window_end_text_edit(win);
+}
+pub fn windowBeginIme(win: OsWindow, rect: types.Rect) void {
+    skim_os_window_begin_ime(win, rect);
+}
+pub fn windowSetImeRect(win: OsWindow, rect: types.Rect) void {
+    skim_os_window_set_ime_rect(win, rect);
+}
+pub fn windowEndIme(win: OsWindow) void {
+    skim_os_window_end_ime(win);
 }
 pub fn windowCapabilities(win: OsWindow) types.PlatformCapabilities {
     return skim_os_window_capabilities(win);

@@ -230,7 +230,7 @@ static BOOL skim_get_allow_key_window(NSWindow* win) {
  * SkimView — flipped NSView driving draw, hit-testing, events, and inline IME
  * ========================================================================= */
 
-@interface SkimView : NSView <NSTextFieldDelegate> {
+@interface SkimView : NSView <NSTextFieldDelegate, NSTextInputClient> {
 @public
     SkimWindowFlags flags;
     SkimWindowCallbacks cbs;
@@ -257,6 +257,13 @@ static BOOL skim_get_allow_key_window(NSWindow* win) {
     BOOL savedAllowKeyWindow;
     BOOL savedIgnoresMouseEvents;
     CGFloat lastScale;
+
+    // Canvas IME (live WYSIWYG text editing)
+    BOOL imeActive;
+    SkimRect imeRect;
+    NSString* markedText;
+    NSRange markedSelRange;
+    BOOL imeHandledKey;
 }
 
 - (void)finishTextEditCommit:(BOOL)commit;
@@ -284,6 +291,11 @@ static BOOL skim_get_allow_key_window(NSWindow* win) {
         self->savedAllowKeyWindow = YES;
         self->savedIgnoresMouseEvents = NO;
         self->lastScale = 1.0;
+        self->imeActive = NO;
+        self->imeRect = {0, 0, 0, 0};
+        self->markedText = nil;
+        self->markedSelRange = NSMakeRange(NSNotFound, 0);
+        self->imeHandledKey = NO;
         self.wantsLayer = NO;
         self.clipsToBounds = YES;
     }
@@ -534,6 +546,11 @@ static BOOL skim_get_allow_key_window(NSWindow* win) {
 
 - (void)keyDown:(NSEvent*)event {
     // Do not call [super keyDown:] to avoid NSBeep for unhandled keys.
+    if (self->imeActive) {
+        self->imeHandledKey = NO;
+        [self interpretKeyEvents:@[event]];
+        if (self->imeHandledKey) return;
+    }
     if (!self->cbs.on_key_down) return;
     uint16_t key = skim_macos_key_to_skim(event.keyCode);
     NSString* chars = skim_macos_printable_key_text(event);
@@ -596,6 +613,89 @@ static BOOL skim_get_allow_key_window(NSWindow* win) {
 - (void)controlTextDidEndEditing:(NSNotification*)note {
     (void)note;
     [self finishTextEditCommit:YES];
+}
+
+/* ---- NSTextInputClient (canvas IME) ---- */
+
+- (void)insertText:(id)string replacementRange:(NSRange)replacementRange {
+    (void)replacementRange;
+    NSString* str = [string isKindOfClass:[NSAttributedString class]] ? [(NSAttributedString*)string string] : (NSString*)string;
+    self->markedText = nil;
+    self->markedSelRange = NSMakeRange(NSNotFound, 0);
+    if (self->cbs.on_ime_preedit) {
+        self->cbs.on_ime_preedit(self->cbs.ctx, "", 0u);
+    }
+    if (str && str.length > 0 && self->cbs.on_text_input) {
+        const char* utf8 = [str UTF8String];
+        if (utf8 && utf8[0] != '\0') {
+            self->cbs.on_text_input(self->cbs.ctx, utf8);
+        }
+    }
+    self->imeHandledKey = YES;
+}
+
+- (void)setMarkedText:(id)string selectedRange:(NSRange)selectedRange replacementRange:(NSRange)replacementRange {
+    (void)replacementRange;
+    NSString* str = [string isKindOfClass:[NSAttributedString class]] ? [(NSAttributedString*)string string] : (NSString*)string;
+    self->markedText = (str && str.length > 0) ? [str copy] : nil;
+    self->markedSelRange = self->markedText ? selectedRange : NSMakeRange(NSNotFound, 0);
+    if (self->cbs.on_ime_preedit) {
+        const char* utf8 = self->markedText ? [self->markedText UTF8String] : "";
+        uint32_t cp = (selectedRange.location != NSNotFound) ? (uint32_t)selectedRange.location : 0u;
+        self->cbs.on_ime_preedit(self->cbs.ctx, utf8 ? utf8 : "", cp);
+    }
+    self->imeHandledKey = YES;
+}
+
+- (void)unmarkText {
+    self->markedText = nil;
+    self->markedSelRange = NSMakeRange(NSNotFound, 0);
+    if (self->cbs.on_ime_preedit) {
+        self->cbs.on_ime_preedit(self->cbs.ctx, "", 0u);
+    }
+}
+
+- (NSRange)selectedRange {
+    return NSMakeRange(0, 0);
+}
+
+- (NSRange)markedRange {
+    if (self->markedText && self->markedText.length > 0) {
+        return NSMakeRange(0, self->markedText.length);
+    }
+    return NSMakeRange(NSNotFound, 0);
+}
+
+- (BOOL)hasMarkedText {
+    return self->markedText != nil && self->markedText.length > 0;
+}
+
+- (NSAttributedString*)attributedSubstringForProposedRange:(NSRange)range actualRange:(NSRangePointer)actualRange {
+    (void)range;
+    (void)actualRange;
+    return nil;
+}
+
+- (NSArray<NSAttributedStringKey>*)validAttributesForMarkedText {
+    return @[];
+}
+
+- (NSRect)firstRectForCharacterRange:(NSRange)range actualRange:(NSRangePointer)actualRange {
+    (void)range;
+    (void)actualRange;
+    NSRect local = NSMakeRect(self->imeRect.x, self->imeRect.y, self->imeRect.w, self->imeRect.h);
+    NSRect inWin = [self convertRect:local toView:nil];
+    return self.window ? [self.window convertRectToScreen:inWin] : inWin;
+}
+
+- (NSUInteger)characterIndexForPoint:(NSPoint)point {
+    (void)point;
+    return 0;
+}
+
+- (void)doCommandBySelector:(SEL)selector {
+    (void)selector;
+    self->imeHandledKey = NO;
 }
 
 @end
@@ -1049,6 +1149,41 @@ void skim_os_window_end_text_edit(SkimWindow win) {
     if (!h) return;
     @autoreleasepool {
         [h->view finishTextEditCommit:NO];
+    }
+}
+
+void skim_os_window_begin_ime(SkimWindow win, SkimRect rect) {
+    SkimWindowHandle* h = skim_win_handle(win);
+    if (!h) return;
+    @autoreleasepool {
+        SkimView* v = h->view;
+        [v finishTextEditCommit:NO];
+        v->imeActive = YES;
+        v->imeRect = rect;
+        v->markedText = nil;
+        v->markedSelRange = NSMakeRange(NSNotFound, 0);
+        if (h->window) {
+            [h->window makeFirstResponder:v];
+        }
+    }
+}
+
+void skim_os_window_set_ime_rect(SkimWindow win, SkimRect rect) {
+    SkimWindowHandle* h = skim_win_handle(win);
+    if (!h) return;
+    @autoreleasepool {
+        h->view->imeRect = rect;
+    }
+}
+
+void skim_os_window_end_ime(SkimWindow win) {
+    SkimWindowHandle* h = skim_win_handle(win);
+    if (!h) return;
+    @autoreleasepool {
+        SkimView* v = h->view;
+        v->imeActive = NO;
+        [v unmarkText];
+        [v.inputContext discardMarkedText];
     }
 }
 

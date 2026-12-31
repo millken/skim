@@ -179,6 +179,8 @@ typedef bool (*SkimCloseFn)(void* ctx);
 typedef void (*SkimEditCommitFn)(void* ctx, const char* text);
 typedef bool (*SkimHitTestFn)(void* ctx, float x, float y);
 typedef void (*SkimDpiChangeFn)(void* ctx, float scale);
+typedef void (*SkimTextInputFn)(void* ctx, const char* text);
+typedef void (*SkimImePreeditFn)(void* ctx, const char* text, uint32_t cursor_pos);
 
 typedef struct {
     void* ctx;
@@ -199,6 +201,8 @@ typedef struct {
     SkimEditCommitFn on_edit_commit;
     SkimHitTestFn on_hit_test;
     SkimDpiChangeFn on_dpi_change;
+    SkimTextInputFn on_text_input;
+    SkimImePreeditFn on_ime_preedit;
 } SkimWindowCallbacks;
 
 /* ============================================================================
@@ -255,6 +259,9 @@ void skim_os_window_set_hit_regions(SkimWindow win, const SkimRect* regions, int
 
 void skim_os_window_begin_text_edit(SkimWindow win, SkimRect rect, const char* text);
 void skim_os_window_end_text_edit(SkimWindow win);
+void skim_os_window_begin_ime(SkimWindow win, SkimRect rect);
+void skim_os_window_set_ime_rect(SkimWindow win, SkimRect rect);
+void skim_os_window_end_ime(SkimWindow win);
 SkimCapabilities skim_os_window_capabilities(SkimWindow win);
 
 /* ============================================================================

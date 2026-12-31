@@ -25,6 +25,8 @@ pub const CloseFn = ?*const fn (?*anyopaque) callconv(.c) bool;
 pub const EditCommitFn = ?*const fn (?*anyopaque, ?[*:0]const u8) callconv(.c) void;
 pub const HitTestFn = ?*const fn (?*anyopaque, f32, f32) callconv(.c) bool;
 pub const DpiChangeFn = ?*const fn (?*anyopaque, f32) callconv(.c) void;
+pub const TextInputFn = ?*const fn (?*anyopaque, ?[*:0]const u8) callconv(.c) void;
+pub const ImePreeditFn = ?*const fn (?*anyopaque, ?[*:0]const u8, u32) callconv(.c) void;
 
 pub const WindowCallbacks = extern struct {
     ctx: ?*anyopaque = null,
@@ -45,6 +47,8 @@ pub const WindowCallbacks = extern struct {
     on_edit_commit: EditCommitFn = null,
     hit_test: HitTestFn = null,
     on_dpi_change: DpiChangeFn = null,
+    on_text_input: TextInputFn = null,
+    on_ime_preedit: ImePreeditFn = null,
 };
 
 pub const max_windows = 16;
@@ -173,6 +177,9 @@ const MockWindow = struct {
     text_edit_rect: types.Rect = .{},
     text_edit_buf: [max_text]u8 = @splat(0),
     text_edit_len: usize = 0,
+
+    ime_active: bool = false,
+    ime_rect: types.Rect = .{},
 };
 
 const MockTimer = struct {
@@ -481,6 +488,16 @@ pub fn lastTextEditSeed(win: OsWindow) []const u8 {
     return w.text_edit_buf[0..w.text_edit_len];
 }
 
+pub fn isImeActive(win: OsWindow) bool {
+    const w = winPtr(win) orelse return false;
+    return w.ime_active;
+}
+
+pub fn lastImeRect(win: OsWindow) types.Rect {
+    const w = winPtr(win) orelse return .{};
+    return w.ime_rect;
+}
+
 pub fn lastHitRegions(win: OsWindow) []const types.Rect {
     const w = winPtr(win) orelse return &.{};
     return w.hit_regions[0..w.hit_regions_count];
@@ -622,6 +639,16 @@ pub fn simulateCommitTextEdit(win: OsWindow, text: [:0]const u8) void {
     const w = winPtr(win) orelse return;
     w.text_edit_active = false;
     if (w.cbs.on_edit_commit) |cb| cb(w.cbs.ctx, text.ptr);
+}
+
+pub fn simulateTextInput(win: OsWindow, text: [:0]const u8) void {
+    const w = winPtr(win) orelse return;
+    if (w.cbs.on_text_input) |cb| cb(w.cbs.ctx, text.ptr);
+}
+
+pub fn simulateImePreedit(win: OsWindow, text: [:0]const u8, cursor_pos: u32) void {
+    const w = winPtr(win) orelse return;
+    if (w.cbs.on_ime_preedit) |cb| cb(w.cbs.ctx, text.ptr, cursor_pos);
 }
 
 // ============================================================================
@@ -843,6 +870,23 @@ pub fn windowBeginTextEdit(win: OsWindow, rect: types.Rect, text: [*:0]const u8)
 pub fn windowEndTextEdit(win: OsWindow) void {
     const w = winPtr(win) orelse return;
     w.text_edit_active = false;
+}
+
+pub fn windowBeginIme(win: OsWindow, rect: types.Rect) void {
+    const w = winPtr(win) orelse return;
+    w.text_edit_active = false;
+    w.ime_active = true;
+    w.ime_rect = rect;
+}
+
+pub fn windowSetImeRect(win: OsWindow, rect: types.Rect) void {
+    const w = winPtr(win) orelse return;
+    w.ime_rect = rect;
+}
+
+pub fn windowEndIme(win: OsWindow) void {
+    const w = winPtr(win) orelse return;
+    w.ime_active = false;
 }
 
 pub fn windowCapabilities(win: OsWindow) types.PlatformCapabilities {
@@ -1391,6 +1435,19 @@ test "headless backend smoke test" {
             self.committed_len = n;
         }
 
+        pub fn onTextInput(self: *@This(), _: *Window, text: []const u8) void {
+            const n = @min(text.len, self.committed.len);
+            @memcpy(self.committed[0..n], text[0..n]);
+            self.committed_len = n;
+        }
+
+        pub fn onImePreedit(self: *@This(), _: *Window, text: []const u8, cursor_pos: u32) void {
+            _ = cursor_pos;
+            const n = @min(text.len, self.committed.len);
+            @memcpy(self.committed[0..n], text[0..n]);
+            self.committed_len = n;
+        }
+
         pub fn hitTest(_: *@This(), _: *Window, x: f32, y: f32) bool {
             return x < 100 and y < 100;
         }
@@ -1452,6 +1509,19 @@ test "headless backend smoke test" {
     simulateCommitTextEdit(win.os_win, "hello");
     try std.testing.expect(!isTextEditActive(win.os_win));
     try std.testing.expectEqualStrings("hello", st.committed[0..st.committed_len]);
+
+    // Canvas IME
+    win.beginIme(.{ .x = 10, .y = 20, .w = 2, .h = 18 });
+    try std.testing.expect(isImeActive(win.os_win));
+    try std.testing.expectEqual(types.Rect{ .x = 10, .y = 20, .w = 2, .h = 18 }, lastImeRect(win.os_win));
+    win.setImeRect(.{ .x = 30, .y = 40, .w = 2, .h = 22 });
+    try std.testing.expectEqual(types.Rect{ .x = 30, .y = 40, .w = 2, .h = 22 }, lastImeRect(win.os_win));
+    simulateImePreedit(win.os_win, "ni", 2);
+    try std.testing.expectEqualStrings("ni", st.committed[0..st.committed_len]);
+    simulateTextInput(win.os_win, "你好");
+    try std.testing.expectEqualStrings("你好", st.committed[0..st.committed_len]);
+    win.endIme();
+    try std.testing.expect(!isImeActive(win.os_win));
 
     // Timer & main dispatch
     const timer = Timer.start(50, &st, State.onTick);

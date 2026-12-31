@@ -57,6 +57,7 @@ typedef struct {
 
 void skim_lin_dc_init(SkimDrawCtxImpl* dc, cairo_t* cr, double width, double height, SkimRect dirty);
 void skim_lin_dc_invalidate(SkimDrawCtxImpl* dc);
+bool skim_lin_is_accessory(void);
 
 #ifdef __cplusplus
 }

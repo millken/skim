@@ -26,7 +26,7 @@ pub fn configure(mod: *std.Build.Module, b: *std.Build) void {
     for (cpp_sources) |src| {
         mod.addCSourceFile(.{ .file = b.path(src), .flags = &cpp_flags });
     }
-    for ([_][]const u8{ "user32", "gdi32", "d2d1", "dwrite", "dwmapi", "ole32", "shcore" }) |lib| {
+    for ([_][]const u8{ "user32", "gdi32", "d2d1", "dwrite", "dwmapi", "ole32", "shcore", "imm32" }) |lib| {
         mod.linkSystemLibrary(lib, .{ .use_pkg_config = .no });
     }
     mod.linkSystemLibrary("c++", .{});

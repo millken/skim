@@ -50,6 +50,11 @@ typedef struct {
     /* Inline edit state (included in input shape while active). */
     bool edit_active;
     SkimRect edit_rect;
+
+    /* Canvas IME context (for live WYSIWYG text editing). */
+    GtkIMContext* im;
+    bool ime_active;
+    SkimRect ime_rect;
 } SkimWin;
 
 static uint32_t skim_lin_mods(guint state) {
@@ -437,9 +442,47 @@ static void skim_lin_deliver_key(GdkEventKey* e, SkimKeyFn cb, void* ctx) {
     cb(ctx, key, skim_lin_mods(e->state), text, text_len);
 }
 
+static void skim_lin_apply_ime_rect(SkimWin* w) {
+    if (!w || !w->im) return;
+    GdkRectangle gr = {
+        (gint)round((double)w->ime_rect.x),
+        (gint)round((double)w->ime_rect.y),
+        (gint)ceil((double)w->ime_rect.w),
+        (gint)ceil((double)w->ime_rect.h),
+    };
+    if (gr.width < 1) gr.width = 1;
+    if (gr.height < 1) gr.height = 1;
+    gtk_im_context_set_cursor_location(w->im, &gr);
+}
+
+static void on_im_commit(GtkIMContext* ctx, const gchar* str, gpointer user) {
+    (void)ctx;
+    SkimWin* w = (SkimWin*)user;
+    if (!w || !w->ime_active || !str || str[0] == ' ') return;
+    if (w->cbs.on_text_input) {
+        w->cbs.on_text_input(w->cbs.ctx, str);
+    }
+}
+
+static void on_im_preedit_changed(GtkIMContext* ctx, gpointer user) {
+    SkimWin* w = (SkimWin*)user;
+    if (!w || !w->ime_active) return;
+    gchar* str = NULL;
+    gint cursor_pos = 0;
+    gtk_im_context_get_preedit_string(ctx, &str, NULL, &cursor_pos);
+    if (w->cbs.on_ime_preedit) {
+        uint32_t cp = cursor_pos > 0 ? (uint32_t)cursor_pos : 0u;
+        w->cbs.on_ime_preedit(w->cbs.ctx, str ? str : "", cp);
+    }
+    g_free(str);
+}
+
 static gboolean on_key_press(GtkWidget* widget, GdkEventKey* e, gpointer user) {
     (void)widget;
     SkimWin* w = (SkimWin*)user;
+    if (w && w->ime_active && w->im) {
+        if (gtk_im_context_filter_keypress(w->im, e)) return TRUE;
+    }
     if (w) skim_lin_deliver_key(e, w->cbs.on_key_down, w->cbs.ctx);
     return FALSE;
 }
@@ -447,6 +490,9 @@ static gboolean on_key_press(GtkWidget* widget, GdkEventKey* e, gpointer user) {
 static gboolean on_key_release(GtkWidget* widget, GdkEventKey* e, gpointer user) {
     (void)widget;
     SkimWin* w = (SkimWin*)user;
+    if (w && w->ime_active && w->im) {
+        if (gtk_im_context_filter_keypress(w->im, e)) return TRUE;
+    }
     if (w) skim_lin_deliver_key(e, w->cbs.on_key_up, w->cbs.ctx);
     return FALSE;
 }
@@ -455,6 +501,9 @@ static gboolean on_focus_in(GtkWidget* widget, GdkEventFocus* e, gpointer user) 
     (void)widget;
     (void)e;
     SkimWin* w = (SkimWin*)user;
+    if (w && w->ime_active && w->im) {
+        gtk_im_context_focus_in(w->im);
+    }
     if (w && w->cbs.on_focus) w->cbs.on_focus(w->cbs.ctx, true);
     return FALSE;
 }
@@ -463,6 +512,9 @@ static gboolean on_focus_out(GtkWidget* widget, GdkEventFocus* e, gpointer user)
     (void)widget;
     (void)e;
     SkimWin* w = (SkimWin*)user;
+    if (w && w->ime_active && w->im) {
+        gtk_im_context_focus_out(w->im);
+    }
     if (w && w->cbs.on_focus) w->cbs.on_focus(w->cbs.ctx, false);
     return FALSE;
 }
@@ -508,6 +560,9 @@ static void on_win_realize(GtkWidget* widget, gpointer user) {
     if (!w) return;
     w->last_scale = gtk_widget_get_scale_factor(widget);
     if (w->last_scale <= 0) w->last_scale = 1;
+    if (w->im && w->area && gtk_widget_get_window(w->area)) {
+        gtk_im_context_set_client_window(w->im, gtk_widget_get_window(w->area));
+    }
     skim_lin_apply_cursor(w);
     if (w->hit_mode >= 0) {
         skim_lin_apply_hit_regions(w);
@@ -560,7 +615,7 @@ static gboolean on_win_delete(GtkWidget* widget, GdkEvent* e, gpointer user) {
         }
     }
     g_list_free(tops);
-    if (visible == 0 && gtk_main_level() > 0) {
+    if (!skim_lin_is_accessory() && visible == 0 && gtk_main_level() > 0) {
         gtk_main_quit();
     }
     return TRUE;
@@ -662,6 +717,13 @@ SkimWindow skim_os_window_create(
         skim_lin_apply_css(w->area, "* { border: 1px solid alpha(currentColor, 0.4); }");
     }
 
+    w->im = gtk_im_multicontext_new();
+    if (w->im) {
+        gtk_im_context_set_use_preedit(w->im, TRUE);
+        g_signal_connect(w->im, "commit", G_CALLBACK(on_im_commit), w);
+        g_signal_connect(w->im, "preedit-changed", G_CALLBACK(on_im_preedit_changed), w);
+    }
+
     gtk_container_add(GTK_CONTAINER(w->overlay), w->area);
     gtk_container_add(GTK_CONTAINER(win), w->overlay);
     gtk_widget_show(w->area);
@@ -695,6 +757,12 @@ void skim_os_window_destroy(SkimWindow win) {
     /* Silence callbacks before tearing down widgets (e.g. focus-out on destroy). */
     memset(&w->cbs, 0, sizeof(w->cbs));
     w->edit_active = false;
+    w->ime_active = false;
+    if (w->im) {
+        gtk_im_context_set_client_window(w->im, NULL);
+        g_object_unref(w->im);
+        w->im = NULL;
+    }
     if (w->resize_idle) {
         g_source_remove(w->resize_idle);
         w->resize_idle = 0;
@@ -943,6 +1011,53 @@ void skim_os_window_end_text_edit(SkimWindow win) {
     SkimWin* w = (SkimWin*)win;
     if (!w) return;
     skim_lin_edit_finish(w, FALSE);
+}
+
+void skim_os_window_begin_ime(SkimWindow win, SkimRect rect) {
+    SkimWin* w = (SkimWin*)win;
+    if (!w) return;
+    if (w->edit) {
+        skim_lin_edit_finish(w, FALSE);
+    }
+    w->ime_active = true;
+    w->ime_rect = rect;
+    if ((w->flags & SKIM_WIN_NON_ACTIVATING) != 0 && w->win) {
+        gtk_window_set_accept_focus(GTK_WINDOW(w->win), TRUE);
+    }
+    if (w->area) {
+        if (!gtk_widget_get_can_focus(w->area)) {
+            gtk_widget_set_can_focus(w->area, TRUE);
+        }
+        if (w->im && gtk_widget_get_window(w->area)) {
+            gtk_im_context_set_client_window(w->im, gtk_widget_get_window(w->area));
+        }
+        gtk_widget_grab_focus(w->area);
+    }
+    skim_lin_apply_ime_rect(w);
+    if (w->im) {
+        gtk_im_context_focus_in(w->im);
+    }
+}
+
+void skim_os_window_set_ime_rect(SkimWindow win, SkimRect rect) {
+    SkimWin* w = (SkimWin*)win;
+    if (!w) return;
+    w->ime_rect = rect;
+    skim_lin_apply_ime_rect(w);
+}
+
+void skim_os_window_end_ime(SkimWindow win) {
+    SkimWin* w = (SkimWin*)win;
+    if (!w || !w->ime_active) return;
+    w->ime_active = false;
+    if (w->im) {
+        gtk_im_context_reset(w->im);
+        gtk_im_context_focus_out(w->im);
+    }
+    if ((w->flags & SKIM_WIN_NON_ACTIVATING) != 0 && w->win) {
+        gtk_window_set_accept_focus(GTK_WINDOW(w->win), FALSE);
+        if (w->area) gtk_widget_set_can_focus(w->area, FALSE);
+    }
 }
 
 SkimCapabilities skim_os_window_capabilities(SkimWindow win) {

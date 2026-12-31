@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <imm.h>
 #include <vector>
 
 namespace skim_win {
@@ -48,6 +49,33 @@ struct SkimWinWindow {
     WNDPROC edit_orig_proc = nullptr;
     bool edit_closing = false;
     SkimRect edit_rect = {0, 0, 0, 0};
+
+    /* Canvas IME state (live WYSIWYG text editing) */
+    bool ime_active = false;
+    SkimRect ime_rect = {0, 0, 0, 0};
+    wchar_t high_surrogate = 0;
+
+    void apply_ime_rect() {
+        if (!hwnd || !IsWindow(hwnd)) return;
+        HIMC himc = ImmGetContext(hwnd);
+        if (!himc) return;
+        float s = scale > 0.0f ? scale : 1.0f;
+        LONG x = static_cast<LONG>(std::lround(ime_rect.x * s));
+        LONG y = static_cast<LONG>(std::lround(ime_rect.y * s));
+        LONG w = std::max<LONG>(1, static_cast<LONG>(std::lround(ime_rect.w * s)));
+        LONG h = std::max<LONG>(1, static_cast<LONG>(std::lround(ime_rect.h * s)));
+        COMPOSITIONFORM cf = {};
+        cf.dwStyle = CFS_POINT;
+        cf.ptCurrentPos = {x, y};
+        ImmSetCompositionWindow(himc, &cf);
+        CANDIDATEFORM cand = {};
+        cand.dwIndex = 0;
+        cand.dwStyle = CFS_EXCLUDE;
+        cand.ptCurrentPos = {x, y + h};
+        cand.rcArea = {x, y, x + w, y + h};
+        ImmSetCandidateWindow(himc, &cand);
+        ImmReleaseContext(hwnd, himc);
+    }
 
     bool is_transparent() const { return (flags & SKIM_WIN_TRANSPARENT) != 0; }
     bool is_non_activating() const { return (flags & SKIM_WIN_NON_ACTIVATING) != 0; }
@@ -809,8 +837,90 @@ LRESULT CALLBACK window_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             return 0;
         }
 
+        case WM_IME_STARTCOMPOSITION:
+            if (w->ime_active) {
+                w->apply_ime_rect();
+                return 0;
+            }
+            break;
+
+        case WM_IME_COMPOSITION:
+            if (w->ime_active) {
+                HIMC himc = ImmGetContext(hwnd);
+                if (himc) {
+                    if (lp & GCS_COMPSTR) {
+                        LONG bytes = ImmGetCompositionStringW(himc, GCS_COMPSTR, nullptr, 0);
+                        std::string utf8;
+                        if (bytes > 0) {
+                            std::wstring buf(static_cast<size_t>(bytes) / sizeof(wchar_t) + 1, L'\0');
+                            ImmGetCompositionStringW(himc, GCS_COMPSTR, buf.data(), bytes);
+                            utf8 = wide_to_utf8(buf.c_str());
+                        }
+                        LONG cursor = ImmGetCompositionStringW(himc, GCS_CURSORPOS, nullptr, 0);
+                        if (w->cbs.on_ime_preedit) {
+                            w->cbs.on_ime_preedit(w->cbs.ctx, utf8.c_str(), cursor > 0 ? static_cast<uint32_t>(cursor) : 0u);
+                        }
+                    }
+                    if (lp & GCS_RESULTSTR) {
+                        LONG bytes = ImmGetCompositionStringW(himc, GCS_RESULTSTR, nullptr, 0);
+                        std::string utf8;
+                        if (bytes > 0) {
+                            std::wstring buf(static_cast<size_t>(bytes) / sizeof(wchar_t) + 1, L'\0');
+                            ImmGetCompositionStringW(himc, GCS_RESULTSTR, buf.data(), bytes);
+                            utf8 = wide_to_utf8(buf.c_str());
+                        }
+                        if (w->cbs.on_ime_preedit) {
+                            w->cbs.on_ime_preedit(w->cbs.ctx, "", 0u);
+                        }
+                        if (!utf8.empty() && w->cbs.on_text_input) {
+                            w->cbs.on_text_input(w->cbs.ctx, utf8.c_str());
+                        }
+                        ImmReleaseContext(hwnd, himc);
+                        return 0;
+                    }
+                    ImmReleaseContext(hwnd, himc);
+                }
+                return 0;
+            }
+            break;
+
+        case WM_IME_ENDCOMPOSITION:
+            if (w->ime_active && w->cbs.on_ime_preedit) {
+                w->cbs.on_ime_preedit(w->cbs.ctx, "", 0u);
+                return 0;
+            }
+            break;
+
+        case WM_CHAR:
+            if (w->ime_active && w->cbs.on_text_input) {
+                wchar_t ch = static_cast<wchar_t>(wp);
+                if (ch >= 0xD800 && ch <= 0xDBFF) {
+                    w->high_surrogate = ch;
+                    return 0;
+                }
+                wchar_t seq[3] = {0, 0, 0};
+                if (ch >= 0xDC00 && ch <= 0xDFFF && w->high_surrogate != 0) {
+                    seq[0] = w->high_surrogate;
+                    seq[1] = ch;
+                    w->high_surrogate = 0;
+                } else {
+                    w->high_surrogate = 0;
+                    if (ch < 0x20 || ch == 0x7F) return 0;
+                    seq[0] = ch;
+                }
+                std::string utf8 = wide_to_utf8(seq);
+                if (!utf8.empty()) {
+                    w->cbs.on_text_input(w->cbs.ctx, utf8.c_str());
+                }
+                return 0;
+            }
+            break;
+
         case WM_KEYDOWN:
         case WM_SYSKEYDOWN: {
+            if (w->ime_active && wp == VK_PROCESSKEY) {
+                return 0;
+            }
             if (w->cbs.on_key_down) {
                 char text[16] = {};
                 int text_len = translate_vk_text(wp, lp, text);
@@ -1242,6 +1352,31 @@ void skim_os_window_end_text_edit(SkimWindow win) {
     auto* w = skim_win::as_win(win);
     if (!w) return;
     w->close_text_edit(false);
+}
+
+void skim_os_window_begin_ime(SkimWindow win, SkimRect rect) {
+    auto* w = skim_win::as_win(win);
+    if (!w || !w->hwnd) return;
+    w->close_text_edit(false);
+    w->ime_active = true;
+    w->ime_rect = rect;
+    w->high_surrogate = 0;
+    SetFocus(w->hwnd);
+    w->apply_ime_rect();
+}
+
+void skim_os_window_set_ime_rect(SkimWindow win, SkimRect rect) {
+    auto* w = skim_win::as_win(win);
+    if (!w) return;
+    w->ime_rect = rect;
+    if (w->ime_active) w->apply_ime_rect();
+}
+
+void skim_os_window_end_ime(SkimWindow win) {
+    auto* w = skim_win::as_win(win);
+    if (!w) return;
+    w->ime_active = false;
+    w->high_surrogate = 0;
 }
 
 SkimCapabilities skim_os_window_capabilities(SkimWindow win) {

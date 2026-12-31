@@ -25,6 +25,8 @@ pub const Window = struct {
     /// - `onMoved(self, win: *Window, pos: types.Point) void`
     /// - `onClose(self, win: *Window) bool`
     /// - `onEditCommit(self, win: *Window, text: []const u8) void`
+    /// - `onTextInput(self, win: *Window, text: []const u8) void`
+    /// - `onImePreedit(self, win: *Window, text: []const u8, cursor_pos: u32) void`
     /// - `hitTest(self, win: *Window, x: f32, y: f32) bool`
     pub fn create(gpa: std.mem.Allocator, opts: types.WindowOptions, handler: anytype) !*Self {
         const HandlerPtr = @TypeOf(handler);
@@ -127,6 +129,18 @@ pub const Window = struct {
 
     pub fn endTextEdit(self: *Self) void {
         platform.backend.windowEndTextEdit(self.os_win);
+    }
+
+    pub fn beginIme(self: *Self, rect: types.Rect) void {
+        platform.backend.windowBeginIme(self.os_win, rect);
+    }
+
+    pub fn setImeRect(self: *Self, rect: types.Rect) void {
+        platform.backend.windowSetImeRect(self.os_win, rect);
+    }
+
+    pub fn endIme(self: *Self) void {
+        platform.backend.windowEndIme(self.os_win);
     }
 
     pub fn capabilities(self: *const Self) types.PlatformCapabilities {
@@ -251,6 +265,18 @@ pub const Window = struct {
                 const u = unwrap(ctx);
                 u.h.onDpiChange(u.win, scale);
             }
+
+            fn onTextInput(ctx: ?*anyopaque, text: ?[*:0]const u8) callconv(.c) void {
+                const u = unwrap(ctx);
+                const slice: []const u8 = if (text) |t| std.mem.span(t) else "";
+                u.h.onTextInput(u.win, slice);
+            }
+
+            fn onImePreedit(ctx: ?*anyopaque, text: ?[*:0]const u8, cursor_pos: u32) callconv(.c) void {
+                const u = unwrap(ctx);
+                const slice: []const u8 = if (text) |t| std.mem.span(t) else "";
+                u.h.onImePreedit(u.win, slice, cursor_pos);
+            }
         };
 
         return .{
@@ -272,6 +298,8 @@ pub const Window = struct {
             .on_edit_commit = if (@hasDecl(Handler, "onEditCommit")) T.onEditCommit else null,
             .hit_test = if (@hasDecl(Handler, "hitTest")) T.hitTest else null,
             .on_dpi_change = if (@hasDecl(Handler, "onDpiChange")) T.onDpiChange else null,
+            .on_text_input = if (@hasDecl(Handler, "onTextInput")) T.onTextInput else null,
+            .on_ime_preedit = if (@hasDecl(Handler, "onImePreedit")) T.onImePreedit else null,
         };
     }
 };
