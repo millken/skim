@@ -591,6 +591,8 @@ pub const Context = struct {
     /// Syncs `state.viewport_height` / `state.content_height` before clamping, handles wheel
     /// scrolling immediately (0-frame lag; `dy > 0` scrolls toward top), scrollbar thumb dragging
     /// (captured even outside `viewport`), and track click jump.
+    /// Wheel events are consumed in draw order by the first hovered scrollable that can move
+    /// (when scroll areas are nested, the outermost hovered scroll area consumes the wheel).
     pub fn scrollArea(
         self: *Context,
         key: []const u8,
@@ -728,6 +730,7 @@ pub const Context = struct {
 
     /// Begin a clipped, translated scroll viewport.
     /// Content drawn before `endScroll` uses content-local coordinates starting at `(0, 0)`.
+    /// Note: wheel consumption follows draw order (if nested, the outermost hovered scroll area consumes wheel input).
     pub fn beginScroll(
         self: *Context,
         g: *DrawContext,

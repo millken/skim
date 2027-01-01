@@ -329,7 +329,7 @@ const DemoState = struct {
             skim.App.quit();
             return;
         }
-        if (ev.key == .d and !ev.modifiers.ctrl and !ev.modifiers.command) {
+        if (ev.key == .d and !ev.modifiers.ctrl and !ev.modifiers.command and !ev.modifiers.alt) {
             self.dark_mode = !self.dark_mode;
             win.redraw();
         }
