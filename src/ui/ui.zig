@@ -41,6 +41,7 @@ pub const max_hit_regions: usize = 256;
 pub const max_clip_depth: usize = 8;
 pub const max_focusables: usize = 128;
 pub const max_key_queue: usize = 8;
+pub const max_scroll_candidates: usize = 16;
 
 /// Platform default wheel scaling (points per scroll delta unit):
 /// macOS reports points via `NSEvent.scrollingDeltaY`; Windows/headless report notch deltas (±1).
@@ -222,6 +223,7 @@ pub const SliderInteraction = struct {
 
 pub const ScrollState = struct {
     offset_y: f32 = 0,
+    prev_offset_y: f32 = 0,
     content_height: f32 = 0,
     viewport_height: f32 = 0,
     dragging_thumb: bool = false,
@@ -261,6 +263,7 @@ pub const ScrollScope = struct {
     viewport: Rect,
     interaction: ScrollInteraction,
     expected_clip_depth: usize,
+    pushed_clip: bool,
     scrollbar_radius: f32,
 };
 
@@ -358,6 +361,11 @@ const ClipFrame = struct {
     offset_y: f32 = 0,
 };
 
+const ScrollCandidate = struct {
+    state: *ScrollState,
+    wheel_scale: f32,
+};
+
 pub const Context = struct {
     hot_id: u32 = 0,
     active_id: u32 = 0,
@@ -375,9 +383,8 @@ pub const Context = struct {
     mouse_released: bool = false,
     scroll_dx: f32 = 0,
     scroll_dy: f32 = 0,
-    scroll_consumed: bool = false,
-    cur_scroll_hover_id: u32 = 0,
-    prev_scroll_hover_id: u32 = 0,
+    scroll_candidates: [max_scroll_candidates]ScrollCandidate = undefined,
+    scroll_candidate_len: usize = 0,
     key_queue: [max_key_queue]KeyPress = undefined,
     key_len: usize = 0,
     focus_list: [max_focusables]u32 = @splat(0),
@@ -413,8 +420,6 @@ pub const Context = struct {
         if (ev.button == .left) {
             self.mouse_down = true;
             self.mouse_pressed = true;
-            self.drag_origin_x = ev.x;
-            self.drag_origin_y = ev.y;
         }
     }
 
@@ -456,6 +461,9 @@ pub const Context = struct {
         self.scroll_dy += ev.dy;
     }
 
+    /// Enqueue a key press for keyboard focus navigation and widget activation.
+    /// Callers using inline text editing (`Window.beginTextEdit` / `beginIme`)
+    /// should skip forwarding keys to `Context` while an editor is active.
     pub fn feedKeyDown(self: *Context, ev: *const EvKey) void {
         if (ev.key == .undefined) return;
         const kp: KeyPress = .{ .key = ev.key, .modifiers = ev.modifiers };
@@ -493,8 +501,7 @@ pub const Context = struct {
         self.hot_id = 0;
         self.focus_len = 0;
         self.clip_depth = 0;
-        self.cur_scroll_hover_id = 0;
-        self.scroll_consumed = false;
+        self.scroll_candidate_len = 0;
         self.desired_cursor = .arrow;
         self.needs_redraw = false;
     }
@@ -540,6 +547,28 @@ pub const Context = struct {
             self.key_len = 0;
         }
 
+        // Resolve pending scroll wheel innermost -> outermost, handing off across clamp boundaries.
+        if (self.scroll_dy != 0 and self.scroll_candidate_len > 0) {
+            var ci: usize = self.scroll_candidate_len;
+            while (ci > 0) {
+                ci -= 1;
+                const cand = self.scroll_candidates[ci];
+                const max_off = cand.state.maxOffsetY();
+                if (max_off <= 0.5) continue;
+                const next_off = std.math.clamp(
+                    cand.state.offset_y - self.scroll_dy * cand.wheel_scale,
+                    0.0,
+                    max_off,
+                );
+                if (next_off != cand.state.offset_y) {
+                    cand.state.offset_y = next_off;
+                    self.needs_redraw = true;
+                    break;
+                }
+            }
+        }
+        self.scroll_candidate_len = 0;
+
         const next_active = if (self.mouse_down) self.active_id else 0;
         if (self.hot_id != self.prev_hot_id or
             next_active != self.prev_active_id or
@@ -550,13 +579,11 @@ pub const Context = struct {
         self.prev_hot_id = self.hot_id;
         self.prev_active_id = next_active;
         self.prev_focus_id = self.focus_id;
-        self.prev_scroll_hover_id = self.cur_scroll_hover_id;
 
         self.mouse_pressed = false;
         self.mouse_released = false;
         self.scroll_dx = 0;
         self.scroll_dy = 0;
-        self.scroll_consumed = false;
         self.clip_depth = 0;
         if (!self.mouse_down) {
             self.active_id = 0;
@@ -606,8 +633,9 @@ pub const Context = struct {
 
     /// Push a nested clip rectangle (in current local coordinates) and local->parent translation.
     /// `clip_window` is intersected with all ancestors; offsets accumulate to window space.
-    pub fn pushClipOffset(self: *Context, clip_local: Rect, delta_x: f32, delta_y: f32) void {
-        if (self.clip_depth >= max_clip_depth) return;
+    /// Returns `false` when `max_clip_depth` is already reached (no frame pushed).
+    pub fn pushClipOffset(self: *Context, clip_local: Rect, delta_x: f32, delta_y: f32) bool {
+        if (self.clip_depth >= max_clip_depth) return false;
         const parent = self.currentClip();
         const raw_clip: Rect = .{
             .x = clip_local.x + parent.offset_x,
@@ -625,6 +653,7 @@ pub const Context = struct {
             .offset_y = parent.offset_y + delta_y,
         };
         self.clip_depth += 1;
+        return true;
     }
 
     pub fn popClipOffset(self: *Context) void {
@@ -756,20 +785,21 @@ pub const Context = struct {
         for (item_rects) |r| self.addHitRegion(r);
 
         var any_enabled = false;
+        var any_visible = false;
         if (!opts.disabled) {
-            for (0..n) |idx| {
+            for (item_rects, 0..) |r, idx| {
                 if (!segmentDisabled(opts, idx)) {
                     any_enabled = true;
-                    break;
+                    if (!self.clipToWindow(r).isEmpty()) any_visible = true;
                 }
             }
         }
         const effective_disabled = opts.disabled or !any_enabled;
-        if (!effective_disabled and opts.focusable) {
+        if (!effective_disabled and opts.focusable and any_visible) {
             self.registerFocusable(group_id);
         }
 
-        const is_focused = !effective_disabled and self.focus_id == group_id;
+        const is_focused = !effective_disabled and any_visible and self.focus_id == group_id;
         var hot_idx: ?usize = null;
         var active_idx: ?usize = null;
         var changed = false;
@@ -872,7 +902,8 @@ pub const Context = struct {
             };
         }
 
-        if (opts.focusable) {
+        const visible = !self.clipToWindow(rect).isEmpty();
+        if (opts.focusable and visible) {
             self.registerFocusable(widget_id);
         }
 
@@ -905,8 +936,8 @@ pub const Context = struct {
             self.desired_cursor = .pointer;
         }
 
-        // Keyboard stepping when focused.
-        if (self.focus_id == widget_id and range > 0) {
+        // Keyboard stepping when focused and visible.
+        if (visible and self.focus_id == widget_id and range > 0) {
             const step = if (opts.step > 0) opts.step else range * 0.05;
             const pre_nav = self.preNavKeyCount();
             for (self.key_queue[0..pre_nav]) |kp| {
@@ -956,16 +987,13 @@ pub const Context = struct {
         // Always sync dimensions before clamping so externally initialized ScrollState stays valid.
         state.viewport_height = @max(0.0, viewport.h);
         state.content_height = @max(0.0, content_height);
-        const old_offset = state.offset_y;
+        const before_area = state.offset_y;
         state.clamp();
 
         const max_off = state.maxOffsetY();
         self.addHitRegion(viewport);
 
         const hovered = self.pointerIn(viewport);
-        if (hovered and max_off > 0.5) {
-            self.cur_scroll_hover_id = widget_id;
-        }
 
         const inset = @max(0.0, opts.scrollbar_inset);
         const sb_w = @max(2.0, opts.scrollbar_width);
@@ -1048,20 +1076,20 @@ pub const Context = struct {
             state.dragging_thumb = false;
         }
 
-        // Wheel scroll (innermost-wins): dy > 0 scrolls toward top (offset_y decreases).
-        if (hovered and !self.scroll_consumed and self.scroll_dy != 0 and max_off > 0.5) {
-            const can_consume = (self.prev_scroll_hover_id == 0 or self.prev_scroll_hover_id == widget_id);
-            if (can_consume) {
-                const next_off = std.math.clamp(state.offset_y - self.scroll_dy * opts.wheel_scale, 0.0, max_off);
-                if (next_off != state.offset_y) {
-                    state.offset_y = next_off;
-                    self.scroll_consumed = true;
-                }
-            }
+        // Defer wheel resolution to endFrame() so nested viewports resolve innermost -> outermost
+        // on the very first frame and hand off cleanly across clamp boundaries.
+        if (hovered and self.scroll_dy != 0 and max_off > 0.5 and self.scroll_candidate_len < max_scroll_candidates) {
+            self.scroll_candidates[self.scroll_candidate_len] = .{
+                .state = state,
+                .wheel_scale = opts.wheel_scale,
+            };
+            self.scroll_candidate_len += 1;
         }
 
-        const offset_changed = state.offset_y != old_offset;
-        if (offset_changed) {
+        const mutated_now = state.offset_y != before_area;
+        const offset_changed = state.offset_y != state.prev_offset_y;
+        state.prev_offset_y = state.offset_y;
+        if (mutated_now) {
             self.needs_redraw = true;
             if (show_sb) {
                 thumb_rect.y = track_rect.y + (if (max_off > 0) (state.offset_y / max_off) * thumb_travel else 0.0);
@@ -1623,11 +1651,12 @@ pub const Context = struct {
             g.clipRect(viewport.x, viewport.y, viewport.w, viewport.h);
         }
         g.translate(viewport.x, viewport.y - state.offset_y);
-        self.pushClipOffset(viewport, viewport.x, viewport.y - state.offset_y);
+        const pushed = self.pushClipOffset(viewport, viewport.x, viewport.y - state.offset_y);
         return .{
             .viewport = viewport,
             .interaction = interaction,
             .expected_clip_depth = self.clip_depth,
+            .pushed_clip = pushed,
             .scrollbar_radius = opts.scrollbar_width * 0.5,
         };
     }
@@ -1635,7 +1664,9 @@ pub const Context = struct {
     /// End a scroll viewport, restoring clip/transform and drawing the overlay scrollbar thumb.
     pub fn endScroll(self: *Context, g: *DrawContext, scope: ScrollScope) void {
         std.debug.assert(self.clip_depth == scope.expected_clip_depth);
-        self.popClipOffset();
+        if (scope.pushed_clip) {
+            self.popClipOffset();
+        }
         g.restore();
 
         const inter = scope.interaction;
@@ -2056,7 +2087,8 @@ pub const Context = struct {
             };
         }
 
-        if (opts.focusable) {
+        const visible = !self.clipToWindow(rect).isEmpty();
+        if (opts.focusable and visible) {
             self.registerFocusable(widget_id);
         }
 
@@ -2079,7 +2111,7 @@ pub const Context = struct {
             self.active_id = 0;
         }
 
-        const is_focused = self.focus_id == widget_id;
+        const is_focused = visible and self.focus_id == widget_id;
         if (is_focused) {
             const pre_nav = self.preNavKeyCount();
             for (self.key_queue[0..pre_nav]) |kp| {
@@ -2137,7 +2169,7 @@ pub const Context = struct {
 
     fn findAdjacentEnabled(n: usize, current: usize, dir: i2, opts: SegmentAreaOptions) ?usize {
         if (current >= n or segmentDisabled(opts, current)) {
-            return findFirstEnabled(n, opts);
+            return if (dir > 0) findFirstEnabled(n, opts) else findLastEnabled(n, opts);
         }
         if (dir > 0) {
             var i = current + 1;
@@ -2267,7 +2299,7 @@ test "Context addHitRegion bounds safety, overflow saturation, and clip intersec
     try std.testing.expectEqual(@as(usize, 0), ui.hitRegions().len);
 
     // Clipped partial intersection & fully clipped-out skip
-    ui.pushClipOffset(.{ .x = 20, .y = 20, .w = 100, .h = 100 }, 20, 10);
+    try std.testing.expect(ui.pushClipOffset(.{ .x = 20, .y = 20, .w = 100, .h = 100 }, 20, 10));
     ui.addHitRegion(.{ .x = 0, .y = 0, .w = 50, .h = 30 }); // window=(20,10,50,30) ∩ (20,20,100,100) = (20,20,50,20)
     ui.addHitRegion(.{ .x = 0, .y = 200, .w = 50, .h = 30 }); // completely outside clip -> skipped
     try std.testing.expectEqual(@as(usize, 1), ui.hitRegions().len);

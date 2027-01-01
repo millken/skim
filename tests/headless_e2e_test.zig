@@ -1311,8 +1311,14 @@ test "E2E: beginScroll/endScroll wheel, thumb drag outside viewport, clipped exi
     headless.simulateScroll(win.os_win, 0, -2.0);
     headless.pumpDraw(win.os_win);
     try std.testing.expectApproxEqAbs(@as(f32, 40.0), st.outer_scroll.offset_y, 0.01);
-    try std.testing.expect(st.last_outer.offset_changed);
     try std.testing.expect(st.last_res.needs_redraw);
+    // Scheduled follow-up redraw renders at the new offset (clearing btn0's hover/focus as it scrolls out)
+    headless.pumpDraw(win.os_win);
+    try std.testing.expect(st.last_outer.offset_changed);
+    try std.testing.expectEqual(@as(u32, 0), st.ui.focus_id);
+    // Next frame settles cleanly at 0% idle CPU
+    headless.pumpDraw(win.os_win);
+    try std.testing.expect(!st.last_res.needs_redraw);
 
     // After scrolling offset_y = 40, btn0 (content y=10..40) is now at window y=-10..20 (fully above viewport y=20)
     // Clicking at (50, 15) MUST NOT hit btn0; toggle at content y=10..40 is also scrolled out.
@@ -1492,4 +1498,204 @@ test "E2E: desktop widgets (card, badge, buttonStyled, checkbox, segmentedContro
     st.ui.feedMouseUp(&.{ .button = .left, .x = 310, .y = 212 });
     headless.pumpDraw(win.os_win);
     try std.testing.expect(!st.auto_start);
+}
+
+test "E2E: nested scroll first-frame innermost-wins and clamp-boundary hand-off to outer" {
+    headless.reset();
+    defer headless.reset();
+
+    const State = struct {
+        ui: skim.ui.Context = skim.ui.Context.init(),
+        outer: skim.ui.ScrollState = .{},
+        inner: skim.ui.ScrollState = .{},
+
+        pub fn onDraw(self: *@This(), win: *skim.Window, g: *skim.DrawContext) void {
+            self.ui.beginFrame();
+            // Outer viewport (0, 0, 300, 120), content = 400 (max_off = 280)
+            const s_out = self.ui.beginScroll(g, "outer", .{ .x = 0, .y = 0, .w = 300, .h = 120 }, 400, &self.outer, .{ .wheel_scale = 20.0 });
+            // Inner viewport at content-local (10, 10, 200, 80), content = 230 (max_off = 150)
+            const s_in = self.ui.beginScroll(g, "inner", .{ .x = 10, .y = 10, .w = 200, .h = 80 }, 230, &self.inner, .{ .wheel_scale = 10.0 });
+            self.ui.endScroll(g, s_in);
+            self.ui.endScroll(g, s_out);
+            _ = self.ui.endFrameAndSync(win, .{ .apply_hit_regions = false });
+        }
+
+        pub fn onScroll(self: *@This(), win: *skim.Window, ev: skim.EvScroll) void {
+            self.ui.feedScroll(&ev);
+            win.redraw();
+        }
+    };
+
+    var st: State = .{};
+    const win = try skim.Window.create(std.testing.allocator, .{
+        .title = "nested-scroll-handoff",
+        .frame = .{ .x = 0, .y = 0, .w = 300, .h = 140 },
+    }, &st);
+    defer win.destroy();
+
+    // Case 1: First-frame move directly onto inner + scroll in the SAME frame (no prior hover redraw)
+    st.ui.feedMouseMove(&.{ .button = .none, .x = 50, .y = 40 });
+    headless.simulateScroll(win.os_win, 0, -3.0);
+    headless.pumpDraw(win.os_win);
+    try std.testing.expectApproxEqAbs(@as(f32, 30.0), st.inner.offset_y, 0.01);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.0), st.outer.offset_y, 0.01);
+
+    // Case 2: Inner at bottom clamp boundary (150), wheel down -> outer takes over seamlessly on same frame
+    st.inner.offset_y = 150.0;
+    headless.pumpDraw(win.os_win);
+    headless.simulateScroll(win.os_win, 0, -1.5);
+    headless.pumpDraw(win.os_win);
+    try std.testing.expectApproxEqAbs(@as(f32, 150.0), st.inner.offset_y, 0.01);
+    try std.testing.expectApproxEqAbs(@as(f32, 30.0), st.outer.offset_y, 0.01);
+}
+
+test "E2E: clipped-out widgets excluded from Tab focus ring and scrolled-out focus auto-clears" {
+    headless.reset();
+    defer headless.reset();
+
+    const State = struct {
+        ui: skim.ui.Context = skim.ui.Context.init(),
+        scroll: skim.ui.ScrollState = .{},
+        top_clicks: u32 = 0,
+        far_clicks: u32 = 0,
+        far_slider: f32 = 50.0,
+        far_seg: usize = 0,
+
+        pub fn onDraw(self: *@This(), win: *skim.Window, g: *skim.DrawContext) void {
+            self.ui.beginFrame();
+            const scope = self.ui.beginScroll(g, "list", .{ .x = 20, .y = 20, .w = 260, .h = 120 }, 400, &self.scroll, .{});
+            if (self.ui.button(g, "btn_top", .{ .x = 10, .y = 10, .w = 100, .h = 30 }, "Top")) {
+                self.top_clicks += 1;
+            }
+            // All three widgets below live at y >= 200 (completely outside 120px viewport at offset 0)
+            if (self.ui.button(g, "btn_far", .{ .x = 10, .y = 200, .w = 100, .h = 30 }, "Far")) {
+                self.far_clicks += 1;
+            }
+            _ = self.ui.slider(g, "sld_far", .{ .x = 10, .y = 240, .w = 120, .h = 24 }, &self.far_slider, 0, 100);
+            const segs = [_]skim.Rect{
+                .{ .x = 10, .y = 280, .w = 60, .h = 28 },
+                .{ .x = 70, .y = 280, .w = 60, .h = 28 },
+            };
+            _ = self.ui.segmentedArea("seg_far", &segs, &self.far_seg, .{});
+            self.ui.endScroll(g, scope);
+            _ = self.ui.endFrameAndSync(win, .{ .apply_hit_regions = false });
+        }
+    };
+
+    var st: State = .{};
+    const win = try skim.Window.create(std.testing.allocator, .{
+        .title = "clipped-focus-e2e",
+        .frame = .{ .x = 0, .y = 0, .w = 300, .h = 200 },
+    }, &st);
+    defer win.destroy();
+
+    headless.pumpDraw(win.os_win);
+
+    // Tab focuses btn_top; another Tab wraps back to btn_top (clipped widgets NOT in focus ring)
+    st.ui.feedKeyDown(&.{ .key = .tab });
+    headless.pumpDraw(win.os_win);
+    try std.testing.expectEqual(st.ui.id("btn_top"), st.ui.focus_id);
+
+    st.ui.feedKeyDown(&.{ .key = .tab });
+    headless.pumpDraw(win.os_win);
+    try std.testing.expectEqual(st.ui.id("btn_top"), st.ui.focus_id);
+    try std.testing.expectEqual(@as(u32, 0), st.far_clicks);
+
+    // Scroll btn_top completely out of view (offset_y = 60 -> btn_top y=10..40 is above viewport):
+    // stale focus auto-clears AND Space does NOT fire btn_top!
+    st.scroll.offset_y = 60.0;
+    st.ui.feedKeyDown(&.{ .key = .space });
+    headless.pumpDraw(win.os_win);
+    try std.testing.expectEqual(@as(u32, 0), st.top_clicks);
+    try std.testing.expectEqual(@as(u32, 0), st.ui.focus_id);
+}
+
+test "E2E: pushClipOffset at max_clip_depth and 9th nested beginScroll/endScroll preserve parent stack" {
+    headless.reset();
+    defer headless.reset();
+
+    // Direct pushClipOffset saturation check
+    var ui = skim.ui.Context.init();
+    ui.beginFrame();
+    for (0..skim.ui.max_clip_depth) |_| {
+        try std.testing.expect(ui.pushClipOffset(.{ .x = 0, .y = 0, .w = 200, .h = 200 }, 1, 1));
+    }
+    try std.testing.expectEqual(skim.ui.max_clip_depth, ui.clip_depth);
+    try std.testing.expect(!ui.pushClipOffset(.{ .x = 0, .y = 0, .w = 200, .h = 200 }, 1, 1));
+    try std.testing.expectEqual(skim.ui.max_clip_depth, ui.clip_depth);
+    try std.testing.expectEqual(skim.Rect{ .x = 8, .y = 8, .w = 10, .h = 10 }, ui.localToWindow(.{ .x = 0, .y = 0, .w = 10, .h = 10 }));
+
+    // 9 nested beginScroll/endScroll calls via ScrollScope.pushed_clip
+    const State = struct {
+        ui: skim.ui.Context = skim.ui.Context.init(),
+        states: [9]skim.ui.ScrollState = @splat(.{}),
+        depth_after_9th_end: usize = 0,
+        ninth_pushed: bool = true,
+
+        pub fn onDraw(self: *@This(), _: *skim.Window, g: *skim.DrawContext) void {
+            self.ui.beginFrame();
+            var scopes: [9]skim.ui.ScrollScope = undefined;
+            for (0..9) |i| {
+                var kbuf: [16]u8 = undefined;
+                const k = std.mem.print(&kbuf, "sc_{d}", .{i}) catch "sc";
+                scopes[i] = self.ui.beginScroll(g, k, .{ .x = 1, .y = 1, .w = 100, .h = 100 }, 200, &self.states[i], .{});
+            }
+            self.ninth_pushed = scopes[8].pushed_clip;
+            self.ui.endScroll(g, scopes[8]);
+            self.depth_after_9th_end = self.ui.clip_depth;
+            var j: usize = 8;
+            while (j > 0) {
+                j -= 1;
+                self.ui.endScroll(g, scopes[j]);
+            }
+            _ = self.ui.endFrame();
+        }
+    };
+
+    var st: State = .{};
+    const win = try skim.Window.create(std.testing.allocator, .{
+        .title = "clip-depth-e2e",
+        .frame = .{ .x = 0, .y = 0, .w = 200, .h = 200 },
+    }, &st);
+    defer win.destroy();
+
+    headless.pumpDraw(win.os_win);
+    try std.testing.expect(!st.ninth_pushed);
+    try std.testing.expectEqual(skim.ui.max_clip_depth, st.depth_after_9th_end);
+    try std.testing.expectEqual(@as(usize, 0), st.ui.clip_depth);
+}
+
+test "E2E: segmentedArea Left from invalid/disabled selection picks last enabled segment" {
+    headless.reset();
+    defer headless.reset();
+
+    const State = struct {
+        ui: skim.ui.Context = skim.ui.Context.init(),
+        sel: usize = 1, // initially pointing at disabled segment 1
+
+        pub fn onDraw(self: *@This(), _: *skim.Window, _: *skim.DrawContext) void {
+            self.ui.beginFrame();
+            const rects = [_]skim.Rect{
+                .{ .x = 0, .y = 0, .w = 50, .h = 28 },
+                .{ .x = 50, .y = 0, .w = 50, .h = 28 },
+                .{ .x = 100, .y = 0, .w = 50, .h = 28 },
+            };
+            _ = self.ui.segmentedArea("seg", &rects, &self.sel, .{ .disabled_mask = 1 << 1 });
+            _ = self.ui.endFrame();
+        }
+    };
+
+    var st: State = .{};
+    const win = try skim.Window.create(std.testing.allocator, .{
+        .title = "seg-invalid-left",
+        .frame = .{ .x = 0, .y = 0, .w = 200, .h = 80 },
+    }, &st);
+    defer win.destroy();
+
+    headless.pumpDraw(win.os_win);
+    st.ui.feedKeyDown(&.{ .key = .tab });
+    headless.pumpDraw(win.os_win);
+    st.ui.feedKeyDown(&.{ .key = .left });
+    headless.pumpDraw(win.os_win);
+    try std.testing.expectEqual(@as(usize, 2), st.sel);
 }
