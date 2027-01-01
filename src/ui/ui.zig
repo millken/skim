@@ -1,27 +1,45 @@
-//! Zero-allocation immediate-mode micro-widget layer for skim.
+//! Zero-allocation immediate-mode UI layer for skim:
+//! - Layout engine (`skim.ui.layout`)
+//! - Clip & coordinate offset stack (`pushClipOffset`, `popClipOffset`, `pointerIn`, `mouseLocal`)
+//! - Headless interaction primitives (`buttonArea`, `buttonAreaWith`, `checkboxArea`,
+//!   `segmentedArea`, `sliderArea`, `scrollArea`)
+//! - Scroll viewport helper (`beginScroll`/`endScroll`), UTF-8 `textTruncated`,
+//!   and existing micro-widgets (`iconButton`, `button`, `toggle`, `slider`, `meter`, `resizeHandles`)
 //!
 //! Usage inside a window handler:
-//! - Forward mouse events to `feedMouseDown/Up/Move/Drag/Exit`.
+//! - Forward input events to `feedMouseDown/Up/Move/Drag/Exit` and `feedScroll`.
 //! - Inside `onDraw(self, win, g)`:
 //!   1. `ui.beginFrame()`
-//!   2. Call widgets (`button`, `toggle`, `slider`, `meter`, `resizeHandles`)
-//!   3. `const res = ui.endFrame()`
-//!   4. `win.setHitRegions(res.hit_regions); win.setCursor(res.cursor);`
+//!   2. Call layout + headless/micro widgets
+//!   3. `_ = ui.endFrameAndSync(win, .{ ... })`
 
 const std = @import("std");
+const builtin = @import("builtin");
 const types = @import("../types.zig");
 const events = @import("../events.zig");
 const DrawContext = @import("../draw.zig").DrawContext;
 const Window = @import("../window.zig").Window;
+const platform = @import("../platform/platform.zig");
 
+pub const layout = @import("layout.zig");
+
+const Point = types.Point;
 const Rect = types.Rect;
 const Size = types.Size;
 const Color = types.Color;
+const Align = types.Align;
 const CursorShape = types.CursorShape;
+const FontStyle = types.FontStyle;
 const EvMouse = events.EvMouse;
+const EvScroll = events.EvScroll;
 
 pub const max_id_depth: usize = 16;
-pub const max_hit_regions: usize = 64;
+pub const max_hit_regions: usize = 256;
+pub const max_clip_depth: usize = 8;
+
+/// Platform default wheel scaling (points per scroll delta unit):
+/// macOS reports points via `NSEvent.scrollingDeltaY`; Windows/headless report notch deltas (±1).
+pub const default_wheel_scale: f32 = if (!platform.is_headless and builtin.target.os.tag == .macos) 1.0 else 36.0;
 
 pub const Theme = struct {
     bg: Color = Color.rgba(0.11, 0.12, 0.15, 0.90),
@@ -70,6 +88,108 @@ pub const SyncOptions = struct {
     fallback_cursor: ?CursorShape = null,
 };
 
+pub const AreaOptions = struct {
+    disabled: bool = false,
+    cursor: CursorShape = .pointer,
+};
+
+pub const Interaction = struct {
+    hot: bool,
+    active: bool,
+    clicked: bool,
+    disabled: bool = false,
+};
+
+pub const ToggleInteraction = struct {
+    hot: bool,
+    active: bool,
+    disabled: bool,
+    checked: bool,
+    changed: bool,
+};
+
+pub const SegmentAreaOptions = struct {
+    disabled: bool = false,
+    disabled_mask: u64 = 0,
+};
+
+pub const SegmentInteraction = struct {
+    selected: usize,
+    changed: bool,
+    hot_index: ?usize,
+    active_index: ?usize,
+};
+
+pub const SliderInteraction = struct {
+    hot: bool,
+    active: bool,
+    disabled: bool,
+    changed: bool,
+    norm: f32,
+};
+
+pub const ScrollState = struct {
+    offset_y: f32 = 0,
+    content_height: f32 = 0,
+    viewport_height: f32 = 0,
+    dragging_thumb: bool = false,
+    drag_start_mouse_y: f32 = 0,
+    drag_start_offset_y: f32 = 0,
+
+    pub fn maxOffsetY(self: ScrollState) f32 {
+        return @max(0.0, self.content_height - self.viewport_height);
+    }
+
+    pub fn clamp(self: *ScrollState) void {
+        self.offset_y = std.math.clamp(self.offset_y, 0.0, self.maxOffsetY());
+    }
+};
+
+pub const ScrollOptions = struct {
+    wheel_scale: f32 = default_wheel_scale,
+    corner_radius: f32 = 0,
+    scrollbar_width: f32 = 6.0,
+    scrollbar_inset: f32 = 4.0,
+    min_thumb_height: f32 = 24.0,
+    thumb_color: ?Color = null,
+};
+
+pub const ScrollInteraction = struct {
+    offset_y: f32,
+    max_offset_y: f32,
+    offset_changed: bool,
+    show_scrollbar: bool,
+    hovered: bool,
+    track_rect: Rect,
+    thumb_rect: Rect,
+    thumb_hot: bool,
+    thumb_active: bool,
+};
+
+pub const ScrollScope = struct {
+    viewport: Rect,
+    interaction: ScrollInteraction,
+    expected_clip_depth: usize,
+    pushed_clip: bool,
+    scrollbar_radius: f32,
+    thumb_color: ?Color,
+};
+
+pub const TextOptions = struct {
+    font_family: [:0]const u8 = "",
+    font_size: ?f32 = null,
+    style: FontStyle = .{},
+    color: ?Color = null,
+    h_align: Align = .left,
+    v_align: Align = .center,
+};
+
+const ClipFrame = struct {
+    clip_window: Rect = .{},
+    offset_x: f32 = 0,
+    offset_y: f32 = 0,
+};
+
 pub const Context = struct {
     hot_id: u32 = 0,
     active_id: u32 = 0,
@@ -83,6 +203,11 @@ pub const Context = struct {
     mouse_down: bool = false,
     mouse_pressed: bool = false,
     mouse_released: bool = false,
+    scroll_dx: f32 = 0,
+    scroll_dy: f32 = 0,
+    scroll_consumed: bool = false,
+    clip_stack: [max_clip_depth]ClipFrame = @splat(.{}),
+    clip_depth: usize = 0,
     id_stack: [max_id_depth]u32 = @splat(0),
     id_depth: usize = 0,
     hit_buf: [max_hit_regions]Rect = @splat(.{}),
@@ -108,8 +233,6 @@ pub const Context = struct {
         if (ev.button == .left) {
             self.mouse_down = true;
             self.mouse_pressed = true;
-            self.drag_origin_x = ev.x;
-            self.drag_origin_y = ev.y;
         }
     }
 
@@ -146,11 +269,18 @@ pub const Context = struct {
         }
     }
 
+    pub fn feedScroll(self: *Context, ev: *const EvScroll) void {
+        self.scroll_dx += ev.dx;
+        self.scroll_dy += ev.dy;
+    }
+
     // ---- Frame lifecycle ----
 
     pub fn beginFrame(self: *Context) void {
         self.hit_len = 0;
         self.hot_id = 0;
+        self.clip_depth = 0;
+        self.scroll_consumed = false;
         self.desired_cursor = .arrow;
         self.needs_redraw = false;
     }
@@ -169,6 +299,10 @@ pub const Context = struct {
 
         self.mouse_pressed = false;
         self.mouse_released = false;
+        self.scroll_dx = 0;
+        self.scroll_dy = 0;
+        self.scroll_consumed = false;
+        self.clip_depth = 0;
         if (!self.mouse_down) {
             self.active_id = 0;
             self.active_handle = .none;
@@ -202,11 +336,71 @@ pub const Context = struct {
         return self.hit_buf[0..self.hit_len];
     }
 
-    pub fn addHitRegion(self: *Context, r: Rect) void {
-        if (r.isEmpty()) return;
+    /// Register a local-space rect into `hit_buf` after translating to window space
+    /// and intersecting with the active clip stack. Fully clipped-out rects consume 0 slots.
+    pub fn addHitRegion(self: *Context, local_rect: Rect) void {
+        if (local_rect.isEmpty()) return;
+        const win_rect = self.clipToWindow(local_rect);
+        if (win_rect.isEmpty()) return;
         if (self.hit_len >= self.hit_buf.len) return;
-        self.hit_buf[self.hit_len] = r;
+        self.hit_buf[self.hit_len] = win_rect;
         self.hit_len += 1;
+    }
+
+    // ---- Clip & coordinate offset stack ----
+
+    /// Push a nested clip rectangle (in current local coordinates) and local->parent translation.
+    /// `clip_window` is intersected with all ancestors; offsets accumulate to window space.
+    /// Returns `false` when `max_clip_depth` is already reached (no frame pushed).
+    pub fn pushClipOffset(self: *Context, clip_local: Rect, delta_x: f32, delta_y: f32) bool {
+        if (self.clip_depth >= max_clip_depth) return false;
+        const parent = self.currentClip();
+        const raw_clip: Rect = .{
+            .x = clip_local.x + parent.offset_x,
+            .y = clip_local.y + parent.offset_y,
+            .w = clip_local.w,
+            .h = clip_local.h,
+        };
+        const clip_win = if (self.clip_depth > 0)
+            raw_clip.intersect(parent.clip_window)
+        else
+            raw_clip;
+        self.clip_stack[self.clip_depth] = .{
+            .clip_window = clip_win,
+            .offset_x = parent.offset_x + delta_x,
+            .offset_y = parent.offset_y + delta_y,
+        };
+        self.clip_depth += 1;
+        return true;
+    }
+
+    pub fn popClipOffset(self: *Context) void {
+        if (self.clip_depth > 0) self.clip_depth -= 1;
+    }
+
+    pub fn localToWindow(self: *const Context, local_rect: Rect) Rect {
+        if (self.clip_depth == 0) return local_rect;
+        const top = self.clip_stack[self.clip_depth - 1];
+        return .{
+            .x = local_rect.x + top.offset_x,
+            .y = local_rect.y + top.offset_y,
+            .w = local_rect.w,
+            .h = local_rect.h,
+        };
+    }
+
+    pub fn mouseLocal(self: *const Context) Point {
+        if (self.clip_depth == 0) return .{ .x = self.mouse_x, .y = self.mouse_y };
+        const top = self.clip_stack[self.clip_depth - 1];
+        return .{
+            .x = self.mouse_x - top.offset_x,
+            .y = self.mouse_y - top.offset_y,
+        };
+    }
+
+    /// Clip- and scroll-aware pointer hit test for a local-space rectangle.
+    pub fn pointerIn(self: *const Context, local_rect: Rect) bool {
+        return self.clipToWindow(local_rect).contains(self.mouse_x, self.mouse_y);
     }
 
     // ---- ID stack (FNV-1a 32-bit, never returns 0) ----
@@ -240,13 +434,440 @@ pub const Context = struct {
         return if (h == 0) 1 else h;
     }
 
-    // ---- Widgets ----
+    // ========================================================================
+    // Headless UI interaction primitives (zero drawing, reusable everywhere)
+    // ========================================================================
 
-    pub const Interaction = struct {
-        hot: bool,
-        active: bool,
-        clicked: bool,
-    };
+    /// Pure interaction primitive for custom-drawn buttons / toolbar items.
+    /// Registers `rect` in `hitRegions`, sets `.pointer` cursor on hover/active,
+    /// and returns `clicked = true` on left-button release while still hovering.
+    pub fn buttonArea(self: *Context, key: []const u8, rect: Rect) Interaction {
+        return self.buttonBehaviorWith(self.id(key), rect, .{});
+    }
+
+    pub fn buttonAreaWith(self: *Context, key: []const u8, rect: Rect, opts: AreaOptions) Interaction {
+        return self.buttonBehaviorWith(self.id(key), rect, opts);
+    }
+
+    /// Headless boolean toggle / checkbox primitive.
+    pub fn checkboxArea(
+        self: *Context,
+        key: []const u8,
+        rect: Rect,
+        checked: *bool,
+        opts: AreaOptions,
+    ) ToggleInteraction {
+        const inter = self.buttonBehaviorWith(self.id(key), rect, opts);
+        var changed = false;
+        if (inter.clicked) {
+            checked.* = !checked.*;
+            changed = true;
+            self.needs_redraw = true;
+        }
+        return .{
+            .hot = inter.hot,
+            .active = inter.active,
+            .disabled = inter.disabled,
+            .checked = checked.*,
+            .changed = changed,
+        };
+    }
+
+    /// Headless single-selection segmented control / radio group / tab bar primitive.
+    pub fn segmentedArea(
+        self: *Context,
+        key: []const u8,
+        item_rects: []const Rect,
+        selected: *usize,
+        opts: SegmentAreaOptions,
+    ) SegmentInteraction {
+        const group_id = self.id(key);
+        if (item_rects.len == 0) {
+            return .{ .selected = 0, .changed = false, .hot_index = null, .active_index = null };
+        }
+
+        for (item_rects) |r| self.addHitRegion(r);
+
+        var hot_idx: ?usize = null;
+        var active_idx: ?usize = null;
+        var changed = false;
+
+        if (!opts.disabled) {
+            for (item_rects, 0..) |r, idx| {
+                if (segmentDisabled(opts, idx)) continue;
+                const seg_id = childId(group_id, idx);
+                const hovered = self.pointerIn(r);
+                if (hovered and (self.active_id == 0 or self.active_id == seg_id)) {
+                    self.hot_id = seg_id;
+                    hot_idx = idx;
+                }
+                if (self.active_id == 0 and self.hot_id == seg_id and self.mouse_pressed) {
+                    self.active_id = seg_id;
+                }
+                const was_active = self.active_id == seg_id;
+                if (was_active and self.mouse_released) {
+                    if (hovered and selected.* != idx) {
+                        selected.* = idx;
+                        changed = true;
+                        self.needs_redraw = true;
+                    }
+                    self.active_id = 0;
+                }
+                if (self.active_id == seg_id) active_idx = idx;
+            }
+            if (active_idx != null or (self.active_id == 0 and hot_idx != null)) {
+                self.desired_cursor = .pointer;
+            }
+        }
+
+        return .{
+            .selected = selected.*,
+            .changed = changed,
+            .hot_index = hot_idx,
+            .active_index = active_idx,
+        };
+    }
+
+    /// Headless continuous range slider primitive (clip- and scroll-aware).
+    pub fn sliderArea(
+        self: *Context,
+        key: []const u8,
+        rect: Rect,
+        track_x: f32,
+        track_w: f32,
+        value: *f32,
+        min_val: f32,
+        max_val: f32,
+        opts: AreaOptions,
+    ) SliderInteraction {
+        const widget_id = self.id(key);
+        self.addHitRegion(rect);
+
+        const range = max_val - min_val;
+        const safe_track_w = @max(1.0, track_w);
+
+        if (opts.disabled) {
+            const norm = if (range > 0) std.math.clamp((value.* - min_val) / range, 0.0, 1.0) else 0.0;
+            return .{ .hot = false, .active = false, .disabled = true, .changed = false, .norm = norm };
+        }
+
+        const hovered = self.pointerIn(rect);
+        if (hovered and (self.active_id == 0 or self.active_id == widget_id)) {
+            self.hot_id = widget_id;
+        }
+        if (self.active_id == 0 and self.hot_id == widget_id and self.mouse_pressed) {
+            self.active_id = widget_id;
+        }
+
+        var changed = false;
+        if (self.active_id == widget_id) {
+            self.desired_cursor = opts.cursor;
+            if (range > 0) {
+                const m = self.mouseLocal();
+                const t = std.math.clamp((m.x - track_x) / safe_track_w, 0.0, 1.0);
+                const next = std.math.clamp(min_val + t * range, min_val, max_val);
+                if (next != value.*) {
+                    value.* = next;
+                    changed = true;
+                    self.needs_redraw = true;
+                }
+            }
+            if (self.mouse_released) self.active_id = 0;
+        } else if (self.active_id == 0 and self.hot_id == widget_id) {
+            self.desired_cursor = opts.cursor;
+        }
+
+        const norm = if (range > 0) std.math.clamp((value.* - min_val) / range, 0.0, 1.0) else 0.0;
+        return .{
+            .hot = self.hot_id == widget_id,
+            .active = self.active_id == widget_id,
+            .disabled = false,
+            .changed = changed,
+            .norm = norm,
+        };
+    }
+
+    /// Headless scrollable viewport primitive.
+    /// Syncs `state.viewport_height` / `state.content_height` before clamping, handles wheel
+    /// scrolling immediately (0-frame lag; `dy > 0` scrolls toward top), scrollbar thumb dragging
+    /// (captured even outside `viewport`), and track click jump.
+    /// Wheel events are consumed in draw order by the first hovered scrollable that can move
+    /// (when scroll areas are nested, the outermost hovered scroll area consumes the wheel).
+    pub fn scrollArea(
+        self: *Context,
+        key: []const u8,
+        viewport: Rect,
+        content_height: f32,
+        state: *ScrollState,
+        opts: ScrollOptions,
+    ) ScrollInteraction {
+        const widget_id = self.id(key);
+        const thumb_id = childId(widget_id, 0x5B01);
+
+        state.viewport_height = @max(0.0, viewport.h);
+        state.content_height = @max(0.0, content_height);
+        const old_offset = state.offset_y;
+        state.clamp();
+
+        const max_off = state.maxOffsetY();
+        self.addHitRegion(viewport);
+        const hovered = self.pointerIn(viewport);
+
+        const inset = @max(0.0, opts.scrollbar_inset);
+        const sb_w = @max(2.0, opts.scrollbar_width);
+        const min_thumb = @max(8.0, opts.min_thumb_height);
+        const show_sb = max_off > 0.5 and
+            viewport.w > sb_w + inset * 2.0 and
+            viewport.h > min_thumb + inset * 2.0;
+
+        const track_rect: Rect = if (show_sb) .{
+            .x = viewport.x + viewport.w - inset - sb_w,
+            .y = viewport.y + inset,
+            .w = sb_w,
+            .h = @max(0.0, viewport.h - inset * 2.0),
+        } else .{};
+
+        const thumb_h = if (show_sb)
+            std.math.clamp(track_rect.h * (viewport.h / @max(viewport.h, content_height)), min_thumb, track_rect.h)
+        else
+            0.0;
+        const thumb_travel = @max(0.0, track_rect.h - thumb_h);
+
+        var thumb_rect: Rect = if (show_sb) .{
+            .x = track_rect.x,
+            .y = track_rect.y + (if (max_off > 0) (state.offset_y / max_off) * thumb_travel else 0.0),
+            .w = track_rect.w,
+            .h = thumb_h,
+        } else .{};
+
+        var thumb_hot = false;
+        var thumb_active = false;
+
+        if (show_sb) {
+            const hit_w = @max(sb_w + inset * 2.0, 14.0);
+            const hit_x = viewport.x + viewport.w - hit_w;
+            const thumb_hit: Rect = .{ .x = hit_x, .y = thumb_rect.y, .w = hit_w, .h = thumb_rect.h };
+            const track_hit: Rect = .{ .x = hit_x, .y = track_rect.y, .w = hit_w, .h = track_rect.h };
+
+            const over_thumb = self.pointerIn(thumb_hit);
+            const over_track = self.pointerIn(track_hit);
+
+            if (self.active_id == 0 and self.mouse_pressed) {
+                if (over_thumb) {
+                    self.active_id = thumb_id;
+                    state.dragging_thumb = true;
+                    state.drag_start_mouse_y = self.mouse_y;
+                    state.drag_start_offset_y = state.offset_y;
+                } else if (over_track and thumb_travel > 0) {
+                    const local_my = self.mouseLocal().y;
+                    const desired_top = std.math.clamp(local_my - track_rect.y - thumb_h * 0.5, 0.0, thumb_travel);
+                    state.offset_y = (desired_top / thumb_travel) * max_off;
+                    self.active_id = thumb_id;
+                    state.dragging_thumb = true;
+                    state.drag_start_mouse_y = self.mouse_y;
+                    state.drag_start_offset_y = state.offset_y;
+                }
+            }
+
+            if (self.active_id == thumb_id) {
+                thumb_active = true;
+                self.desired_cursor = .pointer;
+                if (thumb_travel > 0) {
+                    const dy_px = self.mouse_y - state.drag_start_mouse_y;
+                    state.offset_y = std.math.clamp(
+                        state.drag_start_offset_y + (dy_px / thumb_travel) * max_off,
+                        0.0,
+                        max_off,
+                    );
+                }
+                if (self.mouse_released) {
+                    self.active_id = 0;
+                    state.dragging_thumb = false;
+                }
+            } else if (self.active_id == 0 and (over_thumb or over_track)) {
+                self.hot_id = thumb_id;
+                thumb_hot = true;
+                self.desired_cursor = .pointer;
+            }
+        } else if (self.active_id == thumb_id) {
+            self.active_id = 0;
+            state.dragging_thumb = false;
+        }
+
+        // Immediate wheel consumption (0-frame lag): dy > 0 scrolls toward top (offset_y decreases).
+        if (hovered and !self.scroll_consumed and self.scroll_dy != 0 and max_off > 0.5) {
+            const next_off = std.math.clamp(state.offset_y - self.scroll_dy * opts.wheel_scale, 0.0, max_off);
+            if (next_off != state.offset_y) {
+                state.offset_y = next_off;
+                self.scroll_consumed = true;
+            }
+        }
+
+        const offset_changed = state.offset_y != old_offset;
+        if (offset_changed) {
+            self.needs_redraw = true;
+            if (show_sb) {
+                thumb_rect.y = track_rect.y + (if (max_off > 0) (state.offset_y / max_off) * thumb_travel else 0.0);
+            }
+        }
+
+        return .{
+            .offset_y = state.offset_y,
+            .max_offset_y = max_off,
+            .offset_changed = offset_changed,
+            .show_scrollbar = show_sb,
+            .hovered = hovered,
+            .track_rect = track_rect,
+            .thumb_rect = thumb_rect,
+            .thumb_hot = thumb_hot,
+            .thumb_active = thumb_active,
+        };
+    }
+
+    // ========================================================================
+    // Scroll viewport helper & UTF-8 text truncation
+    // ========================================================================
+
+    /// Begin a clipped, translated scroll viewport.
+    /// Content drawn before `endScroll` uses content-local coordinates starting at `(0, 0)`.
+    /// Note: wheel consumption follows draw order (if nested, the outermost hovered scroll area consumes wheel input).
+    pub fn beginScroll(
+        self: *Context,
+        g: *DrawContext,
+        key: []const u8,
+        viewport: Rect,
+        content_height: f32,
+        state: *ScrollState,
+        opts: ScrollOptions,
+    ) ScrollScope {
+        const interaction = self.scrollArea(key, viewport, content_height, state, opts);
+        g.save();
+        if (opts.corner_radius > 0) {
+            g.clipRoundRect(viewport.x, viewport.y, viewport.w, viewport.h, opts.corner_radius);
+        } else {
+            g.clipRect(viewport.x, viewport.y, viewport.w, viewport.h);
+        }
+        g.translate(viewport.x, viewport.y - state.offset_y);
+        const pushed = self.pushClipOffset(viewport, viewport.x, viewport.y - state.offset_y);
+        return .{
+            .viewport = viewport,
+            .interaction = interaction,
+            .expected_clip_depth = self.clip_depth,
+            .pushed_clip = pushed,
+            .scrollbar_radius = opts.scrollbar_width * 0.5,
+            .thumb_color = opts.thumb_color,
+        };
+    }
+
+    /// End a scroll viewport, restoring clip/transform and drawing the overlay scrollbar thumb.
+    pub fn endScroll(self: *Context, g: *DrawContext, scope: ScrollScope) void {
+        std.debug.assert(self.clip_depth == scope.expected_clip_depth);
+        if (scope.pushed_clip) self.popClipOffset();
+        g.restore();
+
+        const inter = scope.interaction;
+        if (inter.show_scrollbar and !inter.thumb_rect.isEmpty()) {
+            const base = scope.thumb_color orelse self.theme.text_muted;
+            const alpha: f32 = if (inter.thumb_active)
+                0.70
+            else if (inter.thumb_hot or inter.hovered)
+                0.48
+            else
+                0.28;
+            g.fillColor(Color.rgba(base.r, base.g, base.b, base.a * alpha));
+            g.fillRoundRect(
+                inter.thumb_rect.x,
+                inter.thumb_rect.y,
+                inter.thumb_rect.w,
+                inter.thumb_rect.h,
+                scope.scrollbar_radius,
+            );
+        }
+    }
+
+    /// Draw single-line text clipped cleanly to `rect.w` with UTF-8-safe `"…"` ellipsis.
+    /// Explicitly configures font on `g` before measuring and drawing.
+    pub fn textTruncated(
+        self: *const Context,
+        g: *DrawContext,
+        str: [:0]const u8,
+        rect: Rect,
+        opts: TextOptions,
+    ) void {
+        if (rect.isEmpty() or str.len == 0) return;
+
+        const size = opts.font_size orelse self.theme.font_size;
+        g.fontStyled(opts.font_family, size, opts.style);
+        g.textColor(opts.color orelse self.theme.text);
+        g.textAlign(opts.h_align, opts.v_align);
+
+        const tx: f32 = switch (opts.h_align) {
+            .right => rect.x + rect.w,
+            .center => rect.x + rect.w * 0.5,
+            else => rect.x,
+        };
+        const ty: f32 = switch (opts.v_align) {
+            .bottom => rect.y + rect.h,
+            .center => rect.y + rect.h * 0.5,
+            else => rect.y,
+        };
+
+        const ellipsis = "\xe2\x80\xa6"; // U+2026 "…"
+        var buf: [256]u8 = undefined;
+        const max_payload: usize = buf.len - 1;
+        const max_prefix: usize = max_payload - ellipsis.len;
+
+        if (str.len <= max_payload and g.measureText(str).width <= rect.w) {
+            g.text(str, tx, ty);
+            return;
+        }
+
+        if (g.measureText(ellipsis).width > rect.w) return;
+
+        const limit = @min(str.len, max_prefix);
+        var boundaries: [253]u16 = undefined;
+        boundaries[0] = 0;
+        var b_len: usize = 1;
+
+        var idx: usize = 0;
+        while (idx < limit) {
+            const seq_len = std.unicode.utf8ByteSequenceLength(str[idx]) catch 1;
+            const next_idx = idx + seq_len;
+            if (next_idx > limit) break;
+            boundaries[b_len] = @intCast(next_idx);
+            b_len += 1;
+            idx = next_idx;
+        }
+
+        var lo: usize = 0;
+        var hi: usize = b_len - 1;
+        var best: usize = 0;
+        while (lo <= hi) {
+            const mid = lo + (hi - lo) / 2;
+            const byte_len: usize = boundaries[mid];
+            @memcpy(buf[0..byte_len], str[0..byte_len]);
+            @memcpy(buf[byte_len .. byte_len + ellipsis.len], ellipsis);
+            buf[byte_len + ellipsis.len] = 0;
+            const cand: [:0]const u8 = buf[0 .. byte_len + ellipsis.len :0];
+            if (g.measureText(cand).width <= rect.w) {
+                best = mid;
+                lo = mid + 1;
+            } else {
+                if (mid == 0) break;
+                hi = mid - 1;
+            }
+        }
+
+        const final_len: usize = boundaries[best];
+        @memcpy(buf[0..final_len], str[0..final_len]);
+        @memcpy(buf[final_len .. final_len + ellipsis.len], ellipsis);
+        buf[final_len + ellipsis.len] = 0;
+        g.text(buf[0 .. final_len + ellipsis.len :0], tx, ty);
+    }
+
+    // ========================================================================
+    // Existing overlay micro-widgets
+    // ========================================================================
 
     pub const IconButtonStyle = struct {
         selected: bool = false,
@@ -257,13 +878,6 @@ pub const Context = struct {
         selected_bg: ?Color = null,
         corner_radius: ?f32 = null,
     };
-
-    /// Pure interaction primitive for custom-drawn buttons / toolbar items.
-    /// Registers `rect` in `hitRegions`, sets `.pointer` cursor on hover/active,
-    /// and returns `clicked = true` on left-button release while still hovering.
-    pub fn buttonArea(self: *Context, key: []const u8, rect: Rect) Interaction {
-        return self.buttonBehavior(self.id(key), rect);
-    }
 
     /// Flat icon-only button suitable for floating screenshot/overlay toolbars.
     /// Draws a rounded pill highlight only when hovered, pressed, or selected,
@@ -356,21 +970,13 @@ pub const Context = struct {
         label: [:0]const u8,
         state: *bool,
     ) bool {
-        const widget_id = self.id(key);
-        const interaction = self.buttonBehavior(widget_id, rect);
-        var changed = false;
-        if (interaction.clicked) {
-            state.* = !state.*;
-            changed = true;
-            self.needs_redraw = true;
-        }
-
-        const on = state.*;
+        const inter = self.checkboxArea(key, rect, state, .{});
+        const on = inter.checked;
         const bg = if (on)
             self.theme.accent
-        else if (interaction.active)
+        else if (inter.active)
             self.theme.bg_active
-        else if (interaction.hot)
+        else if (inter.hot)
             self.theme.bg_hot
         else
             self.theme.bg;
@@ -378,7 +984,7 @@ pub const Context = struct {
         const r = @min(self.theme.corner_radius, @min(rect.w, rect.h) * 0.5);
         g.fillColor(bg);
         g.fillRoundRect(rect.x, rect.y, rect.w, rect.h, r);
-        g.strokeColor(if (on or interaction.hot) self.theme.accent else self.theme.border);
+        g.strokeColor(if (on or inter.hot) self.theme.accent else self.theme.border);
         g.lineWidth(1.0);
         g.strokeRoundRect(rect.x, rect.y, rect.w, rect.h, r);
 
@@ -389,7 +995,7 @@ pub const Context = struct {
             g.text(label, rect.x + rect.w * 0.5, rect.y + rect.h * 0.5);
         }
 
-        return changed;
+        return inter.changed;
     }
 
     pub fn slider(
@@ -401,77 +1007,36 @@ pub const Context = struct {
         min_val: f32,
         max_val: f32,
     ) bool {
-        const widget_id = self.id(key);
-        self.addHitRegion(rect);
-
-        const hovered = rect.contains(self.mouse_x, self.mouse_y);
-        if (hovered and (self.active_id == 0 or self.active_id == widget_id)) {
-            self.hot_id = widget_id;
-        }
-        if (self.active_id == 0 and self.hot_id == widget_id and self.mouse_pressed) {
-            self.active_id = widget_id;
-        }
-
         const track_pad = @min(8.0, rect.w * 0.25);
         const track_x = rect.x + track_pad;
         const track_w = @max(1.0, rect.w - track_pad * 2.0);
-        const range = max_val - min_val;
-
-        var changed = false;
-        if (self.active_id == widget_id) {
-            self.desired_cursor = .pointer;
-            if (range > 0) {
-                const t = std.math.clamp((self.mouse_x - track_x) / track_w, 0.0, 1.0);
-                const next = std.math.clamp(min_val + t * range, min_val, max_val);
-                if (next != value.*) {
-                    value.* = next;
-                    changed = true;
-                    self.needs_redraw = true;
-                }
-            }
-            if (self.mouse_released) {
-                self.active_id = 0;
-            }
-        } else if (self.active_id == 0 and self.hot_id == widget_id) {
-            self.desired_cursor = .pointer;
-        }
-
-        const norm = if (range > 0)
-            std.math.clamp((value.* - min_val) / range, 0.0, 1.0)
-        else
-            0.0;
+        const inter = self.sliderArea(key, rect, track_x, track_w, value, min_val, max_val, .{});
 
         const cy = rect.y + rect.h * 0.5;
         const track_h: f32 = @min(6.0, @max(3.0, rect.h * 0.25));
         const track_y = cy - track_h * 0.5;
 
-        // Track background
         g.fillColor(self.theme.bg_active);
         g.fillRoundRect(track_x, track_y, track_w, track_h, track_h * 0.5);
         g.strokeColor(self.theme.border);
         g.lineWidth(1.0);
         g.strokeRoundRect(track_x, track_y, track_w, track_h, track_h * 0.5);
 
-        // Filled portion
-        const fill_w = track_w * norm;
+        const fill_w = track_w * inter.norm;
         if (fill_w > 0.5) {
             g.fillColor(self.theme.accent);
             g.fillRoundRect(track_x, track_y, fill_w, track_h, track_h * 0.5);
         }
 
-        // Thumb
         const thumb_x = track_x + fill_w;
         const thumb_r = @min(7.0, @max(4.0, rect.h * 0.35));
         g.fillColor(self.theme.handle_fill);
         g.fillCircle(thumb_x, cy, thumb_r);
-        g.strokeColor(if (self.active_id == widget_id or self.hot_id == widget_id)
-            self.theme.accent
-        else
-            self.theme.border);
+        g.strokeColor(if (inter.active or inter.hot) self.theme.accent else self.theme.border);
         g.lineWidth(1.5);
         g.strokeCircle(thumb_x, cy, thumb_r);
 
-        return changed;
+        return inter.changed;
     }
 
     /// Audio level bar with green/amber/red bands and a peak hold marker.
@@ -509,9 +1074,9 @@ pub const Context = struct {
         }
 
         if (!inner.isEmpty() and pk > 0.01) {
-            const px = inner.x + @min(inner.w - 2.0, inner.w * pk);
+            const px_pos = inner.x + @min(inner.w - 2.0, inner.w * pk);
             g.fillColor(if (pk >= 0.85) self.theme.meter_peak else self.theme.text);
-            g.fillRect(px, inner.y, 2.0, inner.h);
+            g.fillRect(px_pos, inner.y, 2.0, inner.h);
         }
 
         g.strokeColor(self.theme.border);
@@ -521,9 +1086,6 @@ pub const Context = struct {
 
     /// Draw and interact with a hollow selection rectangle with 8 resize handles
     /// and 4 draggable perimeter border strips.
-    ///
-    /// Registers ONLY the 4 border strips and 8 handle squares into `hitRegions`
-    /// so pointer events inside the cutout pass through to underlying windows.
     pub fn resizeHandles(
         self: *Context,
         g: *DrawContext,
@@ -538,7 +1100,6 @@ pub const Context = struct {
         const handle_size: f32 = 10.0;
         const handle_half: f32 = handle_size * 0.5;
 
-        // 4 perimeter border strips (centered on the selection edges)
         const strips = [4]Rect{
             .{ .x = sel.x, .y = sel.y - border_half, .w = sel.w, .h = border_hit },
             .{ .x = sel.x, .y = sel.y + sel.h - border_half, .w = sel.w, .h = border_hit },
@@ -546,7 +1107,6 @@ pub const Context = struct {
             .{ .x = sel.x + sel.w - border_half, .y = sel.y, .w = border_hit, .h = sel.h },
         };
 
-        // 8 handle squares (corners first for priority hit-testing)
         const cx = sel.x + sel.w * 0.5;
         const cy = sel.y + sel.h * 0.5;
         const rx = sel.x + sel.w;
@@ -564,22 +1124,23 @@ pub const Context = struct {
             .{ .handle = .e, .rect = .{ .x = rx - handle_half, .y = cy - handle_half, .w = handle_size, .h = handle_size } },
         };
 
-        // Determine hovered handle (corners > edge handles > border strips -> move)
         var hovered: Handle = .none;
         for (handles) |hs| {
-            if (hs.rect.contains(self.mouse_x, self.mouse_y)) {
+            if (self.pointerIn(hs.rect)) {
                 hovered = hs.handle;
                 break;
             }
         }
         if (hovered == .none) {
             for (strips) |s| {
-                if (s.contains(self.mouse_x, self.mouse_y)) {
+                if (self.pointerIn(s)) {
                     hovered = .move;
                     break;
                 }
             }
         }
+
+        const local_m = self.mouseLocal();
 
         if (hovered != .none and (self.active_id == 0 or self.active_id == widget_id)) {
             self.hot_id = widget_id;
@@ -587,8 +1148,8 @@ pub const Context = struct {
         if (self.active_id == 0 and hovered != .none and self.mouse_pressed) {
             self.active_id = widget_id;
             self.active_handle = hovered;
-            self.drag_origin_x = self.mouse_x;
-            self.drag_origin_y = self.mouse_y;
+            self.drag_origin_x = local_m.x;
+            self.drag_origin_y = local_m.y;
             self.drag_start_rect = sel.*;
         }
 
@@ -600,8 +1161,8 @@ pub const Context = struct {
             result.cursor = cursor;
             self.desired_cursor = cursor;
 
-            const dx = self.mouse_x - self.drag_origin_x;
-            const dy = self.mouse_y - self.drag_origin_y;
+            const dx = local_m.x - self.drag_origin_x;
+            const dy = local_m.y - self.drag_origin_y;
             const next = applyResize(self.drag_start_rect, h, dx, dy, bounds, min_size);
             if (!rectsEqual(next, sel.*)) {
                 sel.* = next;
@@ -619,7 +1180,6 @@ pub const Context = struct {
             self.desired_cursor = cursor;
         }
 
-        // Register hit regions AFTER sel.* = next so dragged geometry has zero 1-frame lag
         const final_strips = [4]Rect{
             .{ .x = sel.x, .y = sel.y - border_half, .w = sel.w, .h = border_hit },
             .{ .x = sel.x, .y = sel.y + sel.h - border_half, .w = sel.w, .h = border_hit },
@@ -628,12 +1188,10 @@ pub const Context = struct {
         };
         for (final_strips) |s| self.addHitRegion(s);
 
-        // Draw selection border
         g.strokeColor(self.theme.selection_border);
         g.lineWidth(2.0);
         g.strokeRect(sel.x, sel.y, sel.w, sel.h);
 
-        // Register and draw 8 handle squares reflecting the current (possibly updated) selection rect
         const draw_cx = sel.x + sel.w * 0.5;
         const draw_cy = sel.y + sel.h * 0.5;
         const draw_rx = sel.x + sel.w;
@@ -668,10 +1226,24 @@ pub const Context = struct {
 
     // ---- Internal helpers ----
 
-    fn buttonBehavior(self: *Context, widget_id: u32, rect: Rect) Interaction {
-        self.addHitRegion(rect);
-        const hovered = rect.contains(self.mouse_x, self.mouse_y);
+    fn currentClip(self: *const Context) ClipFrame {
+        if (self.clip_depth == 0) return .{};
+        return self.clip_stack[self.clip_depth - 1];
+    }
 
+    fn clipToWindow(self: *const Context, local_rect: Rect) Rect {
+        const win_rect = self.localToWindow(local_rect);
+        if (self.clip_depth == 0) return win_rect;
+        return win_rect.intersect(self.clip_stack[self.clip_depth - 1].clip_window);
+    }
+
+    fn buttonBehaviorWith(self: *Context, widget_id: u32, rect: Rect, opts: AreaOptions) Interaction {
+        self.addHitRegion(rect);
+        if (opts.disabled) {
+            return .{ .hot = false, .active = false, .clicked = false, .disabled = true };
+        }
+
+        const hovered = self.pointerIn(rect);
         if (hovered and (self.active_id == 0 or self.active_id == widget_id)) {
             self.hot_id = widget_id;
         }
@@ -692,14 +1264,29 @@ pub const Context = struct {
         const is_hot = self.hot_id == widget_id;
         const is_active = self.active_id == widget_id;
         if (is_active or (self.active_id == 0 and is_hot)) {
-            self.desired_cursor = .pointer;
+            self.desired_cursor = opts.cursor;
         }
 
         return .{
             .hot = is_hot,
             .active = is_active,
             .clicked = clicked,
+            .disabled = false,
         };
+    }
+
+    fn childId(parent_id: u32, salt: usize) u32 {
+        var h = parent_id ^ 0xA5;
+        h *%= fnv_prime;
+        h ^= @as(u32, @truncate(salt));
+        h *%= fnv_prime;
+        return if (h == 0) 1 else h;
+    }
+
+    fn segmentDisabled(opts: SegmentAreaOptions, idx: usize) bool {
+        if (opts.disabled) return true;
+        if (idx >= 64) return false;
+        return (opts.disabled_mask & (@as(u64, 1) << @intCast(idx))) != 0;
     }
 
     fn cursorForHandle(handle: Handle) CursorShape {
@@ -774,8 +1361,6 @@ pub const Context = struct {
 // Unit tests (only run when compiled with headless backend)
 // ============================================================================
 
-const platform = @import("../platform/platform.zig");
-
 test "Context FNV-1a id stack collision freedom and non-zero guarantee" {
     var ui = Context.init();
     const root_a = ui.id("ok");
@@ -799,26 +1384,37 @@ test "Context FNV-1a id stack collision freedom and non-zero guarantee" {
     try std.testing.expect(a_ok != root_a);
     try std.testing.expectEqual(root_a, ui.id("ok"));
 
-    // Popping empty stack is safe
     ui.popId();
     ui.popId();
     try std.testing.expectEqual(@as(usize, 0), ui.id_depth);
 
-    // Pushing past capacity is safely bounded
     for (0..max_id_depth + 4) |_| ui.pushId("x");
     try std.testing.expectEqual(max_id_depth, ui.id_depth);
 }
 
-test "Context addHitRegion bounds safety" {
+test "Context addHitRegion bounds safety, overflow saturation, and clip intersection" {
     var ui = Context.init();
     ui.beginFrame();
-    ui.addHitRegion(.{ .x = 0, .y = 0, .w = 0, .h = 10 }); // empty ignored
+    ui.addHitRegion(.{ .x = 0, .y = 0, .w = 0, .h = 10 });
     try std.testing.expectEqual(@as(usize, 0), ui.hitRegions().len);
 
-    for (0..max_hit_regions + 10) |i| {
+    // Clipped partial intersection & fully clipped-out skip
+    try std.testing.expect(ui.pushClipOffset(.{ .x = 20, .y = 20, .w = 100, .h = 100 }, 20, 10));
+    ui.addHitRegion(.{ .x = 0, .y = 0, .w = 50, .h = 30 });
+    ui.addHitRegion(.{ .x = 0, .y = 200, .w = 50, .h = 30 });
+    try std.testing.expectEqual(@as(usize, 1), ui.hitRegions().len);
+    try std.testing.expectEqual(Rect{ .x = 20, .y = 20, .w = 50, .h = 20 }, ui.hitRegions()[0]);
+    ui.popClipOffset();
+    ui.popClipOffset();
+
+    // Overflow boundary at max_hit_regions = 256
+    ui.beginFrame();
+    for (0..max_hit_regions + 25) |i| {
         ui.addHitRegion(.{ .x = @floatFromInt(i), .y = 0, .w = 10, .h = 10 });
     }
     try std.testing.expectEqual(max_hit_regions, ui.hitRegions().len);
+    try std.testing.expectEqual(@as(f32, 0), ui.hitRegions()[0].x);
+    try std.testing.expectEqual(@as(f32, @floatFromInt(max_hit_regions - 1)), ui.hitRegions()[max_hit_regions - 1].x);
     const res = ui.endFrame();
     try std.testing.expectEqual(max_hit_regions, res.hit_regions.len);
 }
@@ -866,12 +1462,10 @@ test "Context widgets zero-alloc state machines (button, toggle, slider, resizeH
     }, &h);
     defer win.destroy();
 
-    // Initial draw registers 3 widgets (meter is visual-only) + 4 strips + 8 handles = 15
     headless.pumpDraw(win.os_win);
     try std.testing.expectEqual(@as(usize, 15), h.last_frame.hit_regions.len);
     try std.testing.expectEqual(CursorShape.arrow, h.last_frame.cursor);
 
-    // Button press + release inside fires once
     h.ui.feedMouseDown(&.{ .button = .left, .x = 30, .y = 20 });
     headless.pumpDraw(win.os_win);
     try std.testing.expectEqual(@as(u32, 0), h.btn_clicks);
@@ -881,14 +1475,12 @@ test "Context widgets zero-alloc state machines (button, toggle, slider, resizeH
     headless.pumpDraw(win.os_win);
     try std.testing.expectEqual(@as(u32, 1), h.btn_clicks);
 
-    // Button press inside + release outside cancels
     h.ui.feedMouseDown(&.{ .button = .left, .x = 30, .y = 20 });
     headless.pumpDraw(win.os_win);
     h.ui.feedMouseUp(&.{ .button = .left, .x = 500, .y = 500 });
     headless.pumpDraw(win.os_win);
     try std.testing.expectEqual(@as(u32, 1), h.btn_clicks);
 
-    // Toggle flips state
     h.ui.feedMouseDown(&.{ .button = .left, .x = 120, .y = 20 });
     headless.pumpDraw(win.os_win);
     h.ui.feedMouseUp(&.{ .button = .left, .x = 120, .y = 20 });
@@ -896,7 +1488,6 @@ test "Context widgets zero-alloc state machines (button, toggle, slider, resizeH
     try std.testing.expect(h.toggle_state);
     try std.testing.expectEqual(@as(u32, 1), h.toggle_changes);
 
-    // Slider clamps at max on drag past right edge
     h.ui.feedMouseDown(&.{ .button = .left, .x = 260, .y = 20 });
     headless.pumpDraw(win.os_win);
     h.ui.feedMouseDrag(&.{ .button = .left, .x = 500, .y = 20 });
@@ -908,7 +1499,6 @@ test "Context widgets zero-alloc state machines (button, toggle, slider, resizeH
     h.ui.feedMouseUp(&.{ .button = .left, .x = 100, .y = 20 });
     headless.pumpDraw(win.os_win);
 
-    // SE handle resize respects min_size
     h.ui.feedMouseDown(&.{ .button = .left, .x = 300, .y = 250 });
     headless.pumpDraw(win.os_win);
     try std.testing.expectEqual(CursorShape.resize_nwse, h.last_frame.cursor);
@@ -917,7 +1507,6 @@ test "Context widgets zero-alloc state machines (button, toggle, slider, resizeH
     try std.testing.expect(h.last_resize.changed);
     try std.testing.expectEqual(@as(f32, 100.0), h.sel.w);
     try std.testing.expectEqual(@as(f32, 80.0), h.sel.h);
-    // Same-frame hit regions reflect updated SE handle (200, 180), not stale (300, 250)
     var hit_new_se = false;
     var hit_old_se = false;
     for (h.last_frame.hit_regions) |r| {
@@ -929,7 +1518,6 @@ test "Context widgets zero-alloc state machines (button, toggle, slider, resizeH
     h.ui.feedMouseUp(&.{ .button = .left, .x = 120, .y = 120 });
     headless.pumpDraw(win.os_win);
 
-    // Interior of sel is NOT in hit_regions
     for (h.last_frame.hit_regions) |r| {
         try std.testing.expect(!r.contains(150, 140));
     }
@@ -994,7 +1582,6 @@ test "Context buttonArea and iconButton behavior (normal, cancel, disabled, sele
     try std.testing.expectEqual(@as(usize, 3), h.last_frame.hit_regions.len);
     try std.testing.expectEqual(@as(u32, 2), IconDraw.draws);
 
-    // Click icon button -> fires and toggles selected
     h.ui.feedMouseDown(&.{ .button = .left, .x = 76, .y = 26 });
     headless.pumpDraw(win.os_win);
     try std.testing.expectEqual(CursorShape.pointer, h.last_frame.cursor);
@@ -1003,17 +1590,14 @@ test "Context buttonArea and iconButton behavior (normal, cancel, disabled, sele
     try std.testing.expectEqual(@as(u32, 1), h.icon_clicks);
     try std.testing.expect(h.selected);
 
-    // Selected state renders accent color
     h.ui.feedMouseMove(&.{ .button = .none, .x = 250, .y = 100 });
     headless.pumpDraw(win.os_win);
-    // Disabled button runs last, so verify via separate check on buttonArea cancel-outside
     h.ui.feedMouseDown(&.{ .button = .left, .x = 116, .y = 26 });
     headless.pumpDraw(win.os_win);
     h.ui.feedMouseUp(&.{ .button = .left, .x = 116, .y = 26 });
     headless.pumpDraw(win.os_win);
     try std.testing.expectEqual(@as(u32, 0), h.disabled_clicks);
 
-    // buttonArea click inside fires; release outside cancels
     h.ui.feedMouseDown(&.{ .button = .left, .x = 20, .y = 20 });
     headless.pumpDraw(win.os_win);
     h.ui.feedMouseUp(&.{ .button = .left, .x = 25, .y = 25 });
@@ -1055,23 +1639,19 @@ test "Context endFrameAndSync schedules single follow-up redraw without spinning
     }, &h);
     defer win.destroy();
 
-    // Baseline idle frame: no hover change, no redraw scheduled
     headless.pumpDraw(win.os_win);
     try std.testing.expect(!h.last_res.needs_redraw);
     try std.testing.expect(headless.pendingRedrawRect(win.os_win) == null);
 
-    // Move onto button: hover changed -> requests exactly 1 follow-up redraw
     h.ui.feedMouseMove(&.{ .button = .none, .x = 40, .y = 35 });
     headless.pumpDraw(win.os_win);
     try std.testing.expect(h.last_res.needs_redraw);
     try std.testing.expect(headless.pendingRedrawRect(win.os_win) != null);
 
-    // Follow-up frame settles immediately (0% idle CPU guarantee)
     headless.pumpDraw(win.os_win);
     try std.testing.expect(!h.last_res.needs_redraw);
     try std.testing.expect(headless.pendingRedrawRect(win.os_win) == null);
 
-    // Press & release click -> fires click AND schedules 1 follow-up redraw
     h.ui.feedMouseDown(&.{ .button = .left, .x = 40, .y = 35 });
     headless.pumpDraw(win.os_win);
     try std.testing.expect(h.last_res.needs_redraw);
@@ -1082,7 +1662,6 @@ test "Context endFrameAndSync schedules single follow-up redraw without spinning
     try std.testing.expect(h.last_res.needs_redraw);
     try std.testing.expect(headless.pendingRedrawRect(win.os_win) != null);
 
-    // Settled frame after click does NOT spin
     headless.pumpDraw(win.os_win);
     try std.testing.expect(!h.last_res.needs_redraw);
     try std.testing.expect(headless.pendingRedrawRect(win.os_win) == null);
