@@ -56,7 +56,7 @@ pub const max_timers = 32;
 pub const max_dispatch = 64;
 pub const max_screens = 8;
 pub const max_images = 64;
-pub const max_hit_regions = 64;
+pub const max_hit_regions = 256;
 pub const max_draw_ops = 1024;
 pub const max_title = 256;
 pub const max_text = 256;
@@ -145,6 +145,8 @@ const DrawStateSnapshot = struct {
     dash_len: u8,
     dash_offset: f32,
     dash_buf: [16]f32,
+    tx: f32 = 0,
+    ty: f32 = 0,
 };
 
 const MockWindow = struct {
@@ -1302,6 +1304,7 @@ pub fn drawPathFillStroke(dc: OsDrawCtx) void {
 pub fn drawSave(dc: OsDrawCtx) void {
     const win = drawWin(dc) orelse return;
     if (win.state_depth < win.state_stack.len) {
+        const surf = surfaceForDc(dc);
         win.state_stack[win.state_depth] = .{
             .font_size = win.font_size,
             .font_style = win.font_style,
@@ -1311,6 +1314,8 @@ pub fn drawSave(dc: OsDrawCtx) void {
             .dash_len = win.dash_len,
             .dash_offset = win.dash_offset,
             .dash_buf = win.dash_buf,
+            .tx = if (surf) |s| s.tx else 0,
+            .ty = if (surf) |s| s.ty else 0,
         };
     }
     win.state_depth += 1;
@@ -1331,6 +1336,10 @@ pub fn drawRestore(dc: OsDrawCtx) void {
             win.dash_len = snap.dash_len;
             win.dash_offset = snap.dash_offset;
             win.dash_buf = snap.dash_buf;
+            if (surfaceForDc(dc)) |s| {
+                s.tx = snap.tx;
+                s.ty = snap.ty;
+            }
         }
     }
     pushOp(win, .{ .kind = .restore });

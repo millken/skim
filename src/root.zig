@@ -45,8 +45,9 @@ pub const DrawContext = draw_mod.DrawContext;
 pub const Image = image_mod.Image;
 pub const Surface = surface_mod.Surface;
 
-// Immediate-mode UI widgets
+// Immediate-mode UI widgets & layout
 pub const ui = @import("ui/ui.zig");
+pub const layout = ui.layout;
 
 // Exposed only when built with -Dheadless=true
 pub const headless = if (platform.is_headless) platform.backend else struct {};
@@ -56,6 +57,8 @@ pub const is_headless = platform.is_headless;
 test {
     std.testing.refAllDecls(@This());
     _ = types;
+    _ = ui;
+    _ = ui.layout;
     if (platform.is_headless) {
         _ = platform.backend;
     }

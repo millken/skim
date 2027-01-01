@@ -1006,3 +1006,490 @@ test "E2E: imageFilter, clipRoundRect, and fontStyled ops and save/restore" {
     try std.testing.expect(saw_font_styled);
     try std.testing.expect(saw_font_reset);
 }
+
+test "E2E: headless Surface save/translate/restore restores transform accurately" {
+    headless.reset();
+    defer headless.reset();
+
+    const surf = try skim.Surface.create(std.testing.allocator, 60, 40, 1.0);
+    defer surf.destroy();
+
+    const g = surf.beginDraw() orelse return error.BeginDrawFailed;
+    g.save();
+    g.translate(20, 15);
+    g.fillColor(skim.Color.hex(0x00FF00));
+    g.fillRect(0, 0, 10, 10); // lands at (20..30, 15..25)
+    g.restore();
+
+    // After restore, translation must be back to (0, 0)
+    g.fillColor(skim.Color.hex(0xFF0000));
+    g.fillRect(2, 2, 6, 6); // lands at (2..8, 2..8), NOT (22..28, 17..23)
+    surf.endDraw();
+
+    const rgba = try surf.readRGBAAlloc(std.testing.allocator);
+    defer std.testing.allocator.free(rgba);
+
+    // (24, 19) is green
+    const p_green = (19 * 60 + 24) * 4;
+    try std.testing.expectEqualSlices(u8, &.{ 0, 255, 0, 255 }, rgba[p_green .. p_green + 4]);
+
+    // (4, 4) is red (proves restore reset tx/ty to 0)
+    const p_red = (4 * 60 + 4) * 4;
+    try std.testing.expectEqualSlices(u8, &.{ 255, 0, 0, 255 }, rgba[p_red .. p_red + 4]);
+}
+
+test "E2E: keyboard focus ring, Tab/Shift+Tab wrap, key bursts ([Tab,Tab], [Tab,Space], [Right,Right]), Escape, and stale focus" {
+    headless.reset();
+    defer headless.reset();
+
+    const State = struct {
+        ui: skim.ui.Context = skim.ui.Context.initWithTheme(skim.ui.Theme.light()),
+        btn_clicks: u32 = 0,
+        checked: bool = false,
+        seg_idx: usize = 0,
+        slider_val: f32 = 50.0,
+        show_checkbox: bool = true,
+        last_res: skim.ui.FrameResult = .{ .cursor = .arrow, .hit_regions = &.{}, .needs_redraw = false },
+
+        pub fn onDraw(self: *@This(), win: *skim.Window, g: *skim.DrawContext) void {
+            self.ui.beginFrame();
+            if (self.ui.buttonAreaWith("btn_a", .{ .x = 10, .y = 10, .w = 80, .h = 30 }, .{}).clicked) {
+                self.btn_clicks += 1;
+            }
+            if (self.show_checkbox) {
+                _ = self.ui.checkboxArea("cb_b", .{ .x = 100, .y = 10, .w = 100, .h = 30 }, &self.checked, .{});
+            }
+            const seg_rects = [_]skim.Rect{
+                .{ .x = 10, .y = 50, .w = 60, .h = 28 },
+                .{ .x = 70, .y = 50, .w = 60, .h = 28 },
+                .{ .x = 130, .y = 50, .w = 60, .h = 28 },
+                .{ .x = 190, .y = 50, .w = 60, .h = 28 },
+            };
+            _ = self.ui.segmentedArea("seg_c", &seg_rects, &self.seg_idx, .{});
+            _ = self.ui.sliderArea("sld_d", .{ .x = 10, .y = 90, .w = 120, .h = 24 }, 18, 104, &self.slider_val, 0, 100, .{ .step = 10 });
+            _ = g;
+            self.last_res = self.ui.endFrameAndSync(win, .{ .apply_hit_regions = false });
+        }
+
+        pub fn onKeyDown(self: *@This(), win: *skim.Window, ev: skim.EvKey) void {
+            self.ui.feedKeyDown(&ev);
+            win.redraw();
+        }
+    };
+
+    var st: State = .{};
+    const win = try skim.Window.create(std.testing.allocator, .{
+        .title = "focus-e2e",
+        .frame = .{ .x = 0, .y = 0, .w = 320, .h = 160 },
+    }, &st);
+    defer win.destroy();
+
+    // Baseline idle frame
+    headless.pumpDraw(win.os_win);
+    try std.testing.expect(!st.ui.hasAnyFocus());
+    try std.testing.expect(!st.last_res.needs_redraw);
+
+    // Burst [Tab, Space] -> Frame 1 moves focus to btn_a and keeps Space; Frame 2 activates btn_a
+    headless.simulateKeyDown(win.os_win, .tab, .{}, "");
+    headless.simulateKeyDown(win.os_win, .space, .{}, "");
+    headless.pumpDraw(win.os_win);
+    try std.testing.expectEqual(st.ui.id("btn_a"), st.ui.focus_id);
+    try std.testing.expectEqual(@as(u32, 0), st.btn_clicks);
+    try std.testing.expect(st.last_res.needs_redraw);
+
+    headless.pumpDraw(win.os_win);
+    try std.testing.expectEqual(@as(u32, 1), st.btn_clicks);
+    headless.pumpDraw(win.os_win);
+    try std.testing.expect(!st.last_res.needs_redraw);
+
+    // Burst [Tab, Tab] -> jumps from btn_a across cb_b to seg_c in one frame
+    headless.simulateKeyDown(win.os_win, .tab, .{}, "");
+    headless.simulateKeyDown(win.os_win, .tab, .{}, "");
+    headless.pumpDraw(win.os_win);
+    try std.testing.expectEqual(st.ui.id("seg_c"), st.ui.focus_id);
+
+    // Burst [Right, Right] -> advances seg_c twice in one frame (0 -> 2)
+    headless.simulateKeyDown(win.os_win, .right, .{}, "");
+    headless.simulateKeyDown(win.os_win, .right, .{}, "");
+    headless.pumpDraw(win.os_win);
+    try std.testing.expectEqual(@as(usize, 2), st.seg_idx);
+
+    // Tab -> sld_d, then Right steps +10, Home -> 0, End -> 100
+    headless.simulateKeyDown(win.os_win, .tab, .{}, "");
+    headless.pumpDraw(win.os_win);
+    try std.testing.expectEqual(st.ui.id("sld_d"), st.ui.focus_id);
+    headless.simulateKeyDown(win.os_win, .right, .{}, "");
+    headless.pumpDraw(win.os_win);
+    try std.testing.expectApproxEqAbs(@as(f32, 60.0), st.slider_val, 0.01);
+    headless.simulateKeyDown(win.os_win, .end, .{}, "");
+    headless.pumpDraw(win.os_win);
+    try std.testing.expectApproxEqAbs(@as(f32, 100.0), st.slider_val, 0.01);
+
+    // Tab wraps around from last (sld_d) back to first (btn_a), Shift+Tab wraps back to sld_d
+    headless.simulateKeyDown(win.os_win, .tab, .{}, "");
+    headless.pumpDraw(win.os_win);
+    try std.testing.expectEqual(st.ui.id("btn_a"), st.ui.focus_id);
+    headless.simulateKeyDown(win.os_win, .tab, .{ .shift = true }, "");
+    headless.pumpDraw(win.os_win);
+    try std.testing.expectEqual(st.ui.id("sld_d"), st.ui.focus_id);
+
+    // Focus cb_b, then hide cb_b -> stale focus auto-clears
+    headless.simulateKeyDown(win.os_win, .tab, .{}, "");
+    headless.simulateKeyDown(win.os_win, .tab, .{}, "");
+    headless.pumpDraw(win.os_win);
+    try std.testing.expectEqual(st.ui.id("cb_b"), st.ui.focus_id);
+    headless.simulateKeyDown(win.os_win, .space, .{}, "");
+    headless.pumpDraw(win.os_win);
+    try std.testing.expect(st.checked);
+
+    st.show_checkbox = false;
+    headless.pumpDraw(win.os_win);
+    try std.testing.expectEqual(@as(u32, 0), st.ui.focus_id);
+    try std.testing.expect(st.last_res.needs_redraw);
+
+    // Escape clears focus
+    headless.simulateKeyDown(win.os_win, .tab, .{}, "");
+    headless.pumpDraw(win.os_win);
+    try std.testing.expect(st.ui.hasAnyFocus());
+    headless.simulateKeyDown(win.os_win, .escape, .{}, "");
+    headless.pumpDraw(win.os_win);
+    try std.testing.expect(!st.ui.hasAnyFocus());
+}
+
+test "E2E: segmentedControl disabled segment skip, end clamping, and mouse click" {
+    headless.reset();
+    defer headless.reset();
+
+    const State = struct {
+        ui: skim.ui.Context = skim.ui.Context.initWithTheme(skim.ui.Theme.light()),
+        sel: usize = 0,
+        changes: u32 = 0,
+
+        pub fn onDraw(self: *@This(), _: *skim.Window, g: *skim.DrawContext) void {
+            self.ui.beginFrame();
+            const items = [_]skim.ui.SegmentItem{
+                .{ .label = "A" },
+                .{ .label = "B", .disabled = true },
+                .{ .label = "C" },
+            };
+            if (self.ui.segmentedControl(g, "seg", .{ .x = 10, .y = 10, .w = 240, .h = 32 }, &items, &self.sel, .{ .equal_width = true })) {
+                self.changes += 1;
+            }
+            _ = self.ui.endFrame();
+        }
+    };
+
+    var st: State = .{};
+    const win = try skim.Window.create(std.testing.allocator, .{
+        .title = "seg-e2e",
+        .frame = .{ .x = 0, .y = 0, .w = 300, .h = 100 },
+    }, &st);
+    defer win.destroy();
+
+    headless.pumpDraw(win.os_win);
+    // Focus via Tab, then Right skips disabled index 1 -> lands on index 2
+    st.ui.feedKeyDown(&.{ .key = .tab });
+    headless.pumpDraw(win.os_win);
+    st.ui.feedKeyDown(&.{ .key = .right });
+    headless.pumpDraw(win.os_win);
+    try std.testing.expectEqual(@as(usize, 2), st.sel);
+    try std.testing.expectEqual(@as(u32, 1), st.changes);
+
+    // Another Right clamps at end (stays 2)
+    st.ui.feedKeyDown(&.{ .key = .right });
+    headless.pumpDraw(win.os_win);
+    try std.testing.expectEqual(@as(usize, 2), st.sel);
+
+    // Clicking disabled middle segment (x=130, y=26) is ignored
+    st.ui.feedMouseDown(&.{ .button = .left, .x = 130, .y = 26 });
+    headless.pumpDraw(win.os_win);
+    st.ui.feedMouseUp(&.{ .button = .left, .x = 130, .y = 26 });
+    headless.pumpDraw(win.os_win);
+    try std.testing.expectEqual(@as(usize, 2), st.sel);
+
+    // Clicking first segment (x=40, y=26) selects 0
+    st.ui.feedMouseDown(&.{ .button = .left, .x = 40, .y = 26 });
+    headless.pumpDraw(win.os_win);
+    st.ui.feedMouseUp(&.{ .button = .left, .x = 40, .y = 26 });
+    headless.pumpDraw(win.os_win);
+    try std.testing.expectEqual(@as(usize, 0), st.sel);
+}
+
+test "E2E: beginScroll/endScroll wheel, thumb drag outside viewport, clipped existing widgets, and nested innermost-wins" {
+    headless.reset();
+    defer headless.reset();
+
+    const State = struct {
+        ui: skim.ui.Context = skim.ui.Context.initWithTheme(skim.ui.Theme.light()),
+        outer_scroll: skim.ui.ScrollState = .{},
+        inner_scroll: skim.ui.ScrollState = .{},
+        last_outer: skim.ui.ScrollInteraction = undefined,
+        last_inner: skim.ui.ScrollInteraction = undefined,
+        btn0_clicks: u32 = 0,
+        btn_offscreen_clicks: u32 = 0,
+        toggle_val: bool = false,
+        slider_val: f32 = 0.0,
+        last_res: skim.ui.FrameResult = .{ .cursor = .arrow, .hit_regions = &.{}, .needs_redraw = false },
+
+        pub fn onDraw(self: *@This(), win: *skim.Window, g: *skim.DrawContext) void {
+            self.ui.beginFrame();
+
+            // Outer scroll viewport at (20, 20, 260, 120), content height = 400
+            const vp: skim.Rect = .{ .x = 20, .y = 20, .w = 260, .h = 120 };
+            const outer = self.ui.beginScroll(g, "outer", vp, 400, &self.outer_scroll, .{
+                .wheel_scale = 20.0,
+                .corner_radius = 8.0,
+            });
+            self.last_outer = outer.interaction;
+
+            // Existing widgets inside scrolled viewport (content-local coords):
+            if (self.ui.button(g, "btn0", .{ .x = 10, .y = 10, .w = 100, .h = 30 }, "Top")) {
+                self.btn0_clicks += 1;
+            }
+            _ = self.ui.toggle(g, "tog0", .{ .x = 120, .y = 10, .w = 80, .h = 30 }, "Tog", &self.toggle_val);
+            _ = self.ui.slider(g, "sld0", .{ .x = 10, .y = 50, .w = 120, .h = 24 }, &self.slider_val, 0.0, 100.0);
+
+            // Nested inner scroll viewport at content-local (10, 80, 180, 50), content = 200
+            const inner_vp: skim.Rect = .{ .x = 10, .y = 80, .w = 180, .h = 50 };
+            const inner = self.ui.beginScroll(g, "inner", inner_vp, 200, &self.inner_scroll, .{ .wheel_scale = 10.0 });
+            self.last_inner = inner.interaction;
+            self.ui.endScroll(g, inner);
+
+            // Button far down at content-local y=200 (off-screen when offset_y == 0)
+            if (self.ui.button(g, "btn_far", .{ .x = 10, .y = 200, .w = 100, .h = 30 }, "Far")) {
+                self.btn_offscreen_clicks += 1;
+            }
+
+            self.ui.endScroll(g, outer);
+            self.last_res = self.ui.endFrameAndSync(win, .{ .apply_hit_regions = true });
+        }
+
+        pub fn onScroll(self: *@This(), win: *skim.Window, ev: skim.EvScroll) void {
+            self.ui.feedScroll(&ev);
+            win.redraw();
+        }
+    };
+
+    var st: State = .{};
+    const win = try skim.Window.create(std.testing.allocator, .{
+        .title = "scroll-e2e",
+        .frame = .{ .x = 0, .y = 0, .w = 320, .h = 260 },
+    }, &st);
+    defer win.destroy();
+
+    // Initial draw: verify recorded save/clip_round_rect/translate/restore sequence
+    headless.pumpDraw(win.os_win);
+    var saw_clip_rr = false;
+    var saw_translate = false;
+    var saw_restore = false;
+    for (headless.recordedOps(win.os_win)) |op| {
+        if (op.kind == .clip_round_rect) saw_clip_rr = true;
+        if (op.kind == .translate and op.a == 20 and op.b == 20) saw_translate = true;
+        if (op.kind == .restore) saw_restore = true;
+    }
+    try std.testing.expect(saw_clip_rr);
+    try std.testing.expect(saw_translate);
+    try std.testing.expect(saw_restore);
+
+    // Off-screen btn_far at y=200 (window y=220) is clipped out -> clicking (40, 235) MUST NOT fire
+    st.ui.feedMouseDown(&.{ .button = .left, .x = 40, .y = 235 });
+    headless.pumpDraw(win.os_win);
+    st.ui.feedMouseUp(&.{ .button = .left, .x = 40, .y = 235 });
+    headless.pumpDraw(win.os_win);
+    try std.testing.expectEqual(@as(u32, 0), st.btn_offscreen_clicks);
+
+    // Click btn0 at content (10..110, 10..40) -> window (30..130, 30..60)
+    st.ui.feedMouseDown(&.{ .button = .left, .x = 50, .y = 40 });
+    headless.pumpDraw(win.os_win);
+    st.ui.feedMouseUp(&.{ .button = .left, .x = 50, .y = 40 });
+    headless.pumpDraw(win.os_win);
+    try std.testing.expectEqual(@as(u32, 1), st.btn0_clicks);
+
+    // Wheel scroll down (dy = -2.0 -> offset_y += 40) while hovering outer viewport (not inner)
+    st.ui.feedMouseMove(&.{ .button = .none, .x = 50, .y = 40 });
+    headless.pumpDraw(win.os_win);
+    headless.simulateScroll(win.os_win, 0, -2.0);
+    headless.pumpDraw(win.os_win);
+    try std.testing.expectApproxEqAbs(@as(f32, 40.0), st.outer_scroll.offset_y, 0.01);
+    try std.testing.expect(st.last_outer.offset_changed);
+    try std.testing.expect(st.last_res.needs_redraw);
+
+    // After scrolling offset_y = 40, btn0 (content y=10..40) is now at window y=-10..20 (fully above viewport y=20)
+    // Clicking at (50, 15) MUST NOT hit btn0; toggle at content y=10..40 is also scrolled out.
+    st.ui.feedMouseDown(&.{ .button = .left, .x = 50, .y = 15 });
+    headless.pumpDraw(win.os_win);
+    st.ui.feedMouseUp(&.{ .button = .left, .x = 50, .y = 15 });
+    headless.pumpDraw(win.os_win);
+    try std.testing.expectEqual(@as(u32, 1), st.btn0_clicks);
+
+    // Existing slider at content (10..130, 50..74) is now at window (30..150, 30..54): drag it to max!
+    st.ui.feedMouseDown(&.{ .button = .left, .x = 80, .y = 42 });
+    headless.pumpDraw(win.os_win);
+    st.ui.feedMouseDrag(&.{ .button = .left, .x = 200, .y = 42 });
+    headless.pumpDraw(win.os_win);
+    st.ui.feedMouseUp(&.{ .button = .left, .x = 200, .y = 42 });
+    headless.pumpDraw(win.os_win);
+    try std.testing.expectApproxEqAbs(@as(f32, 100.0), st.slider_val, 0.01);
+
+    // Nested innermost-wins: hover inner viewport at window (30..210, 60..110), then scroll down -> inner moves, outer stays 40
+    st.ui.feedMouseMove(&.{ .button = .none, .x = 60, .y = 80 });
+    headless.pumpDraw(win.os_win);
+    headless.simulateScroll(win.os_win, 0, -3.0);
+    headless.pumpDraw(win.os_win);
+    try std.testing.expectApproxEqAbs(@as(f32, 30.0), st.inner_scroll.offset_y, 0.01);
+    try std.testing.expectApproxEqAbs(@as(f32, 40.0), st.outer_scroll.offset_y, 0.01);
+
+    // Scrollbar thumb drag on outer scrollbar continues even when mouse leaves viewport horizontally!
+    const thumb = st.last_outer.thumb_rect;
+    st.ui.feedMouseDown(&.{ .button = .left, .x = thumb.x + 2, .y = thumb.y + 4 });
+    headless.pumpDraw(win.os_win);
+    try std.testing.expect(st.last_outer.thumb_active);
+    st.ui.feedMouseDrag(&.{ .button = .left, .x = 310, .y = thumb.y + 200 }); // outside viewport
+    headless.pumpDraw(win.os_win);
+    try std.testing.expectApproxEqAbs(@as(f32, 280.0), st.outer_scroll.offset_y, 0.01); // clamped to 400 - 120
+    st.ui.feedMouseUp(&.{ .button = .left, .x = 310, .y = thumb.y + 200 });
+    headless.pumpDraw(win.os_win);
+
+    // Now btn_far (content y=200..230) is visible at window y = 20 - 280 + 200 = -60 (Wait: scroll back to offset 140 -> y = 80..110!)
+    st.outer_scroll.offset_y = 140;
+    headless.pumpDraw(win.os_win);
+    st.ui.feedMouseDown(&.{ .button = .left, .x = 60, .y = 95 });
+    headless.pumpDraw(win.os_win);
+    st.ui.feedMouseUp(&.{ .button = .left, .x = 60, .y = 95 });
+    headless.pumpDraw(win.os_win);
+    try std.testing.expectEqual(@as(u32, 1), st.btn_offscreen_clicks);
+}
+
+test "E2E: textTruncated UTF-8 multibyte boundary, narrow no-op, and >255 byte input" {
+    headless.reset();
+    defer headless.reset();
+
+    // Headless measureText width = codepoint_count * font_size * 0.6.
+    // With font_size = 10.0, each codepoint is 6.0px wide.
+    const State = struct {
+        ui: skim.ui.Context = skim.ui.Context.init(),
+
+        pub fn onDraw(self: *@This(), _: *skim.Window, g: *skim.DrawContext) void {
+            // 1. Fits verbatim (4 chars = 24px <= 40px)
+            self.ui.textTruncated(g, "Test", .{ .x = 0, .y = 0, .w = 40, .h = 20 }, .{ .font_size = 10.0 });
+            // 2. UTF-8 multibyte ("你好世界测试" = 6 codepoints = 36px; rect w=24 -> 3 chars + "…" = 4 cp = 24px)
+            self.ui.textTruncated(g, "你好世界测试", .{ .x = 0, .y = 20, .w = 24, .h = 20 }, .{ .font_size = 10.0 });
+            // 3. Narrower than ellipsis ("…" = 6px > 4px) -> draws nothing
+            self.ui.textTruncated(g, "Hello", .{ .x = 0, .y = 40, .w = 4, .h = 20 }, .{ .font_size = 10.0 });
+            // 4. Input > 255 bytes -> safely truncated with ellipsis
+            const long_str: [:0]const u8 =
+                "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" ++
+                "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb" ++
+                "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc" ++
+                "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd" ++
+                "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee";
+            self.ui.textTruncated(g, long_str, .{ .x = 0, .y = 60, .w = 3000, .h = 20 }, .{ .font_size = 10.0 });
+        }
+    };
+
+    var st: State = .{};
+    const win = try skim.Window.create(std.testing.allocator, .{
+        .title = "trunc-e2e",
+        .frame = .{ .x = 0, .y = 0, .w = 400, .h = 120 },
+    }, &st);
+    defer win.destroy();
+
+    headless.pumpDraw(win.os_win);
+    var texts: [8][]const u8 = undefined;
+    var t_len: usize = 0;
+    for (headless.recordedOps(win.os_win)) |*op| {
+        if (op.kind == .text and t_len < texts.len) {
+            texts[t_len] = op.textSlice();
+            t_len += 1;
+        }
+    }
+
+    // 3 text draws expected (case 3 draws nothing)
+    try std.testing.expectEqual(@as(usize, 3), t_len);
+    try std.testing.expectEqualStrings("Test", texts[0]);
+    try std.testing.expectEqualStrings("你好世\xe2\x80\xa6", texts[1]);
+    try std.testing.expect(std.unicode.utf8ValidateSlice(texts[1]));
+    try std.testing.expect(texts[2].len == 255);
+    try std.testing.expect(std.mem.endsWith(u8, texts[2], "\xe2\x80\xa6"));
+}
+
+test "E2E: desktop widgets (card, badge, buttonStyled, checkbox, segmentedControl) render and settle at 0% idle CPU" {
+    headless.reset();
+    defer headless.reset();
+
+    const State = struct {
+        ui: skim.ui.Context = skim.ui.Context.initWithTheme(skim.ui.Theme.light()),
+        mode: usize = 0,
+        copied: u32 = 0,
+        auto_start: bool = true,
+        last_res: skim.ui.FrameResult = .{ .cursor = .arrow, .hit_regions = &.{}, .needs_redraw = false },
+
+        fn noopIcon(g: *skim.DrawContext, r: skim.Rect, col: skim.Color) void {
+            g.strokeColor(col);
+            g.strokeRect(r.x, r.y, r.w, r.h);
+        }
+
+        pub fn onDraw(self: *@This(), win: *skim.Window, g: *skim.DrawContext) void {
+            self.ui.beginFrame();
+            const seg_items = [_]skim.ui.SegmentItem{
+                .{ .label = "Tailscale", .dot_color = self.ui.theme.success },
+                .{ .label = "LAN / VPN", .dot_color = self.ui.theme.success },
+            };
+            const seg_sz = self.ui.measureSegmented(g, &seg_items, .{});
+            const badge_sz = self.ui.measureBadge(g, "Ready", .{ .dot_color = self.ui.theme.success });
+            const bar = skim.layout.threeSlotBar(.{ .x = 0, .y = 0, .w = 460, .h = 40 }, .{
+                .center_w = seg_sz.width,
+                .right_w = badge_sz.width,
+            });
+            _ = self.ui.segmentedControl(g, "mode", bar.center, &seg_items, &self.mode, .{});
+            self.ui.badge(g, bar.right, "Ready", .{ .dot_color = self.ui.theme.success });
+
+            const card_r: skim.Rect = .{ .x = 16, .y = 50, .w = 428, .h = 120 };
+            self.ui.card(g, card_r, .{});
+            if (self.ui.buttonStyled(g, "copy", .{ .x = 32, .y = 110, .w = 130, .h = 36 }, "Copy Link", .{
+                .variant = .primary,
+                .shadow = true,
+                .leading_icon = noopIcon,
+            })) {
+                self.copied += 1;
+            }
+            self.ui.divider(g, .{ .x = 0, .y = 190, .w = 460, .h = 1 });
+            const cb_sz = self.ui.measureCheckbox(g, "Launch at login", .{});
+            _ = self.ui.checkbox(g, "launch", .{ .x = 300, .y = 200, .w = cb_sz.width, .h = 26 }, "Launch at login", &self.auto_start, .{});
+
+            self.last_res = self.ui.endFrameAndSync(win, .{ .apply_hit_regions = false });
+        }
+    };
+
+    var st: State = .{};
+    const win = try skim.Window.create(std.testing.allocator, .{
+        .title = "desktop-e2e",
+        .frame = .{ .x = 0, .y = 0, .w = 460, .h = 240 },
+    }, &st);
+    defer win.destroy();
+
+    // Frame 1 settles with zero pending redraw
+    headless.pumpDraw(win.os_win);
+    try std.testing.expect(!st.last_res.needs_redraw);
+    try std.testing.expect(headless.pendingRedrawRect(win.os_win) == null);
+
+    // Click Copy Link
+    st.ui.feedMouseDown(&.{ .button = .left, .x = 80, .y = 128 });
+    headless.pumpDraw(win.os_win);
+    st.ui.feedMouseUp(&.{ .button = .left, .x = 80, .y = 128 });
+    headless.pumpDraw(win.os_win);
+    try std.testing.expectEqual(@as(u32, 1), st.copied);
+    try std.testing.expect(st.last_res.needs_redraw);
+
+    // Follow-up frame settles immediately (0% idle CPU)
+    headless.pumpDraw(win.os_win);
+    try std.testing.expect(!st.last_res.needs_redraw);
+    try std.testing.expect(headless.pendingRedrawRect(win.os_win) == null);
+
+    // Toggle checkbox via click
+    st.ui.feedMouseDown(&.{ .button = .left, .x = 310, .y = 212 });
+    headless.pumpDraw(win.os_win);
+    st.ui.feedMouseUp(&.{ .button = .left, .x = 310, .y = 212 });
+    headless.pumpDraw(win.os_win);
+    try std.testing.expect(!st.auto_start);
+}

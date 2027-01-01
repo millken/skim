@@ -40,6 +40,7 @@ pub fn build(b: *std.Build) void {
     const example_specs = [_]struct { name: []const u8, step: []const u8, desc: []const u8 }{
         .{ .name = "overlay_demo", .step = "run-overlay", .desc = "Run recording overlay demo" },
         .{ .name = "widget_demo", .step = "run-widget", .desc = "Run widget & IME demo" },
+        .{ .name = "devices_demo", .step = "run-devices", .desc = "Run desktop devices UI demo" },
     };
     for (example_specs) |spec| {
         const ex_mod = b.createModule(.{
